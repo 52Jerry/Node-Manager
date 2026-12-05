@@ -326,14 +326,17 @@ class StatusMetricSample(BaseModel):
     unavailableReason: str | None = None
 
 
+StatusMetricSamples = dict[
+    Literal["singbox", "cpu", "memory", "connections", "systemConnections"], StatusMetricSample
+]
+
+
 class StatusObservationMetadata(BaseModel):
     # sampledAt in the legacy projection describes the newest observation;
     # availability of each independent metric is authoritative below.
     sampleAttemptedAt: datetime | None = None
     lastSuccessfulSampledAt: datetime | None = None
-    metricSamples: dict[
-        Literal["singbox", "cpu", "memory", "connections", "systemConnections"], StatusMetricSample
-    ] = Field(default_factory=dict)
+    metricSamples: StatusMetricSamples = Field(default_factory=dict)
     connectionsSampleAgeSeconds: float | None = None
     connectionsStale: bool = True
     connectionsAvailable: bool = False
@@ -540,6 +543,7 @@ class NodeSummary(BaseModel):
     memory: float
     connections: int
     systemConnections: int
+    metricSamples: StatusMetricSamples = Field(default_factory=dict)
     userCount: int
     apiAvailable: bool
     lastHeartbeatAt: datetime

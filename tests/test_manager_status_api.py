@@ -129,6 +129,7 @@ class ManagerStatusApiTests(unittest.TestCase):
         )
         with patch.object(main, "get_node_status", return_value=snapshot):
             response = self.client.get("/api/node/status", headers=self.headers)
+            nodes = self.client.get("/api/nodes", headers=self.headers)
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
         self.assertFalse(body["connectionsAvailable"])
@@ -139,6 +140,8 @@ class ManagerStatusApiTests(unittest.TestCase):
         self.assertEqual(body["metricSamples"]["connections"]["sampleAgeSeconds"], 7.3)
         self.assertNotIn("userId", body["metricSamples"]["cpu"])
         self.assertNotIn("sourceIp", body["metricSamples"]["cpu"])
+        self.assertEqual(nodes.status_code, 200, nodes.text)
+        self.assertEqual(nodes.json()["items"][0]["metricSamples"], body["metricSamples"])
 
     def test_heartbeat_preserves_latest_observation_and_independent_policy_state(self):
         stamp = datetime.now(timezone.utc).isoformat()

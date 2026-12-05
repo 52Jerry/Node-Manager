@@ -56,7 +56,7 @@
       <a class="button secondary" href="/docs" target="_blank" rel="noreferrer">API 文档</a>
     </div>
 
-    <div class="status-grid">
+    <div class="status-grid" role="status">
       <div class="metric"><span>节点</span><strong id="node">-</strong></div>
       <div class="metric"><span>sing-box</span><strong id="singbox">-</strong></div>
       <div class="metric"><span>CPU</span><strong id="cpu">-</strong></div>
@@ -161,6 +161,20 @@
       })[character]);
     }
 
+    function formatMetric(snapshot, key, label) {
+      const value = snapshot[key];
+      const sample = snapshot.metricSamples?.[key];
+      const valid = key === 'singbox'
+        ? value === 'running' || value === 'stopped'
+        : Number.isFinite(value) && value >= 0;
+      if (!valid || !sample?.sampledAt) return '不可用';
+
+      const unit = key === 'cpu' || key === 'memory' ? '%' : '';
+      const display = label ?? `${value}${unit}`;
+      if (sample.stale === true) return `${display}（已过期）`;
+      return sample.available === true ? display : '不可用';
+    }
+
     function formatBytes(value) {
       const bytes = Number(value || 0);
       if (bytes < 1024) return `${bytes} B`;
@@ -201,33 +215,43 @@
     async function refreshNodes() {
       const target = document.getElementById('node-list');
       try {
-        const data = await request('/api/nodes?page=1&pageSize=100');
-        target.innerHTML = data.items.length ? data.items.map(item => `<tr>
+        const data = await request('/api/nodes?page=1&pageSize=100', { cache: 'no-store' });
+        target.innerHTML = data.items.length ? data.items.map(item => {
+          const status = formatMetric(item, 'singbox', item.status);
+          return `<tr>
           <td>${escapeHtml(item.name)}<br><small>${escapeHtml(item.nodeId)}</small></td>
           <td>${escapeHtml(item.domain || item.host)}</td>
-          <td class="${item.status === 'online' ? 'ok' : 'bad'}">${escapeHtml(item.status)}</td>
+          <td class="${status === 'online' ? 'ok' : 'bad'}">${escapeHtml(status)}</td>
           <td>Manager ${escapeHtml(item.managerVersion)}<br>sing-box ${escapeHtml(item.singboxVersion)}</td>
-          <td>CPU ${escapeHtml(item.cpu)}% / 内存 ${escapeHtml(item.memory)}%<br>代理连接 ${escapeHtml(item.connections)} / 系统套接字 ${escapeHtml(item.systemConnections)}</td>
+          <td>CPU ${escapeHtml(formatMetric(item, 'cpu'))} / 内存 ${escapeHtml(formatMetric(item, 'memory'))}<br>代理连接 ${escapeHtml(formatMetric(item, 'connections'))} / 系统套接字 ${escapeHtml(formatMetric(item, 'systemConnections'))}</td>
           <td>${escapeHtml(item.userCount)}</td>
-        </tr>`).join('') : '<tr><td colspan="6" class="empty">暂无节点</td></tr>';
+        </tr>`;
+        }).join('') : '<tr><td colspan="6" class="empty">暂无节点</td></tr>';
       } catch (error) {
         target.innerHTML = `<tr><td colspan="6" class="empty bad">${escapeHtml(error.message)}</td></tr>`;
       }
     }
 
+    function renderStatusMetrics(data) {
+      const metrics = {
+        singbox: 'singbox', cpu: 'cpu', memory: 'memory',
+        connections: 'connections', systemConnections: 'system-connections',
+      };
+      for (const [key, id] of Object.entries(metrics)) {
+        document.getElementById(id).textContent = formatMetric(data, key);
+      }
+    }
+
     async function refresh() {
       try {
-        const data = await request('/api/node/status');
+        const data = await request('/api/node/status', { cache: 'no-store' });
         document.getElementById('node').textContent = `${data.name} (${data.host})`;
-        document.getElementById('singbox').textContent = data.singbox;
-        document.getElementById('cpu').textContent = `${data.cpu}%`;
-        document.getElementById('memory').textContent = `${data.memory}%`;
-        document.getElementById('connections').textContent = data.connections;
-        document.getElementById('system-connections').textContent = data.systemConnections;
-        await Promise.all([refreshUsers(), refreshNodes()]);
+        renderStatusMetrics(data);
       } catch (error) {
-        document.getElementById('singbox').textContent = error.message;
+        renderStatusMetrics({});
+        document.getElementById('singbox').textContent = `不可用（${error.message}）`;
       }
+      await Promise.all([refreshUsers(), refreshNodes()]);
     }
 
     document.getElementById('save-token').onclick = () => {

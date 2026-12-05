@@ -1202,6 +1202,7 @@ def get_nodes(
         "memory": current["memory"],
         "connections": current["connections"],
         "systemConnections": current["systemConnections"],
+        "metricSamples": current.get("metricSamples", {}),
         "userCount": monitoring.listed_user_count,
         "apiAvailable": is_api_available(),
         "lastHeartbeatAt": datetime.now(timezone.utc),

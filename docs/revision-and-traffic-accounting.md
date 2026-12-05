@@ -5,6 +5,7 @@
 ## 发布协议
 
 - `POST /api/agent/revision/apply` 的请求仍为 `revisionId/config/registry/allowUserDeletion`；鉴权及 `X-Revision-Signature=HMAC-SHA256({config,registry})` 保持原协议。签名采用 sorted keys、compact JSON、UTF-8。此兼容签名没有新增绑定 revisionId；完整回执摘要绑定该字段及本机 nodeId。
+- `POST /api/agent/revision/apply` 的完整请求体上限为 16 MiB。`POST /api/users/renew` 的上限为 512 KiB，仍支持每批最多 1,000 个用户。超过对应字节数返回 HTTP 413 和 `REQUEST_BODY_TOO_LARGE`。
 - 发布包为 `{version:2,nodeId,revisionId,config,registry}`。`registry` 先归一化，再计算摘要；空对象归一化为 `{version:1,users:{}}`。
 - `currentHash` 改为完整包的 SHA-256；纯配置哈希通过 `configHash` 取得。新增 `registryHash`、`bundleHash`。旧消费者若把 `currentHash` 与纯配置哈希相比，必须改用 `configHash`。本仓库没有发现依赖旧比较语义的运行调用方；网站本轮仅调用 reload-existing，不使用此发布接口。
 - 同 revision ID 内容不同返回冲突；已被较新版本替代的已知 ID 不允许迟到重放，回退只能调用显式 rollback。同 ID 幂等成功也要重新读取配置与 registry；HTTP 幂等缓存不能跳过此检查。
