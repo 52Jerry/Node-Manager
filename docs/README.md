@@ -11,6 +11,7 @@
 | sing-box 设计 | [架构方案](../doc/singbox架构方案.md) |
 | 发布包、恢复日志及流量去重 | [revision-and-traffic-accounting.md](revision-and-traffic-accounting.md) |
 | sing-box 单进程用户更新接入 | [singbox-runtime-integration.md](singbox-runtime-integration.md) |
+| Linux 灰度检查、通过标准与回滚 | [linux-canary-validation.md](linux-canary-validation.md) |
 | 连接快照性能 | [connection-snapshot-performance.txt](connection-snapshot-performance.txt) |
 | 来源 IP 限制 | [SOURCE_IP_LIMITS.md](SOURCE_IP_LIMITS.md) |
 
