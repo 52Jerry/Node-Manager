@@ -68,6 +68,207 @@ class ManagerReadSummaryTests(unittest.TestCase):
         self.assertTrue(totals["available"])
         self.assertEqual(totals["total"], 20)
 
+    def test_user_projection_reuses_cache_and_copies_only_requested_rows(self):
+        store = self.store(connections=250)
+        store["users"]["bob"] = {"upload": 5, "download": 11}
+        self.write_external(store)
+        original_load = traffic.json.load
+        with patch.object(traffic.json, "load", wraps=original_load) as load:
+            first = traffic.get_user_traffic_store_snapshot(["alice"])
+            second = traffic.get_user_traffic_store_snapshot(["bob"])
+        self.assertEqual(load.call_count, 1)
+        self.assertEqual(set(first["users"]), {"alice"})
+        self.assertEqual(set(second["users"]), {"bob"})
+        self.assertEqual(first["connections"], {})
+        first["users"]["alice"]["upload"] = 999
+        self.assertEqual(
+            traffic.get_user_traffic_store_snapshot(["alice"])["users"]["alice"]["upload"],
+            7,
+        )
+
+    def test_user_read_without_online_details_never_scans_connection_rows(self):
+        class ConnectionRows(dict):
+            def items(self):
+                raise AssertionError("connection details must not be scanned")
+
+        store = self.store(connections=1000)
+        store["connections"] = ConnectionRows(store["connections"])
+        result = traffic.get_user_traffic(
+            "alice", refresh=False, store=store, include_online=False
+        )
+        self.assertEqual(result["total"], 20)
+        self.assertIsNone(result["onlineConnections"])
+
+    def test_runtime_split_store_moves_connections_out_of_the_ledger(self):
+        store = self.store(connections=3)
+        store["connectionsCollectedAt"] = store["collectedAt"]
+        store["runtimeCounters"] = {"rows": {}}
+        with patch.object(traffic, "SPLIT_CONNECTION_STORE", True):
+            traffic._write_store(store)
+
+        ledger = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(ledger["connectionStorage"], "separate")
+        self.assertEqual(ledger["connections"], {})
+        self.assertEqual(ledger["connectionCount"], 3)
+        connections_path = traffic._connection_store_path()
+        connection_store = json.loads(connections_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(connection_store["connections"]), 3)
+
+        merged = traffic._read_store()
+        self.assertEqual(len(merged["connections"]), 3)
+        self.assertEqual(merged["connectionsCollectedAt"], store["connectionsCollectedAt"])
+        self.assertEqual(traffic._read_store(include_connections=False)["connections"], {})
+        self.assertTrue(traffic.get_traffic_totals(refresh=False)["available"])
+
+    def test_disabling_split_restores_inline_connections(self):
+        store = self.store(connections=3)
+        store["connectionsCollectedAt"] = store["collectedAt"]
+        store["runtimeCounters"] = {"rows": {}}
+        with patch.object(traffic, "SPLIT_CONNECTION_STORE", True):
+            traffic._write_store(store)
+        snapshot_path = traffic._connection_store_path()
+        old_snapshot = snapshot_path.read_bytes()
+
+        with patch.object(traffic, "SPLIT_CONNECTION_STORE", False):
+            combined = traffic._read_store()
+            combined["connections"] = {"new": {"userId": "alice", "upload": 9}}
+            traffic._write_store(combined)
+
+        ledger = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertNotIn("connectionStorage", ledger)
+        self.assertNotIn("connectionCount", ledger)
+        self.assertEqual(ledger["connections"], combined["connections"])
+        self.assertEqual(snapshot_path.read_bytes(), old_snapshot)
+        traffic._reset_read_summary_cache()
+        self.assertEqual(traffic._read_store()["connections"], combined["connections"])
+        self.assertEqual(traffic.get_proxy_connection_count_snapshot()["connections"], 1)
+
+    def test_failed_ledger_write_does_not_publish_uncommitted_connection_sample(self):
+        store = self.store()
+        store["connectionsCollectedAt"] = store["collectedAt"]
+        store["runtimeCounters"] = {"rows": {}}
+        original_write = traffic._write_json_atomic
+        with patch.object(traffic, "SPLIT_CONNECTION_STORE", True):
+            traffic._write_store(store)
+            update = self.store(upload=99, connections=1)
+            update["connectionsCollectedAt"] = (
+                datetime.fromisoformat(store["connectionsCollectedAt"]) + timedelta(milliseconds=1)
+            ).isoformat()
+            update["runtimeCounters"] = store["runtimeCounters"]
+
+            def fail_ledger(path, value):
+                if path == self.path:
+                    raise OSError("ledger write failed")
+                return original_write(path, value)
+
+            with patch.object(traffic, "_write_json_atomic", side_effect=fail_ledger):
+                with self.assertRaises(OSError):
+                    traffic._write_store(update)
+
+        self.assertIsNone(traffic.get_proxy_connection_count_snapshot()["connections"])
+        self.assertEqual(traffic._read_store()["users"]["alice"]["upload"], 7)
+
+    def test_native_only_write_does_not_migrate_an_inline_snapshot(self):
+        store = self.store()
+        store["runtimeCounters"] = {"rows": {}}
+        self.write_external(store)
+
+        with patch.object(traffic, "SPLIT_CONNECTION_STORE", True):
+            native_only = traffic._read_store(include_connections=False)
+            native_only["users"]["alice"]["upload"] = 15
+            traffic._write_store(native_only, persist_connections=False)
+
+        ledger = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertNotIn("connectionStorage", ledger)
+        self.assertEqual(ledger["connections"], store["connections"])
+        self.assertFalse(traffic._connection_store_path().exists())
+        self.assertEqual(traffic.get_proxy_connection_count_snapshot()["connections"], 2)
+
+    def test_non_due_native_sample_skips_connection_api_and_keeps_old_timestamp(self):
+        store = self.store(connections=2)
+        old = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        store["connectionsCollectedAt"] = old
+        store["runtimeCounters"] = {"rows": {}}
+        with patch.object(traffic, "SPLIT_CONNECTION_STORE", True):
+            traffic._write_store(store)
+            with patch("singbox.runtime_client.enabled", return_value=True), \
+                 patch("singbox.runtime_client.RuntimeClient.counters", return_value={}), \
+                 patch.object(traffic, "_apply_native_counters"), \
+                 patch.object(traffic, "get_user_monitoring_snapshot",
+                              return_value=SimpleNamespace(auth_map={})), \
+                 patch.object(traffic.singbox_api, "get_connections",
+                              side_effect=AssertionError("connection API must be skipped")), \
+                 patch.object(traffic, "_last_connection_sample_monotonic", time.monotonic()):
+                sampled = traffic._sample_traffic()
+
+        self.assertEqual(sampled, ({}, set(), False))
+        with patch.object(traffic, "_read_store", side_effect=AssertionError("unexpected reread")):
+            observation = traffic.get_proxy_connection_count_snapshot()
+        self.assertEqual(observation["connections"], 2)
+        self.assertEqual(observation["collectedAt"], old)
+        written = traffic._read_store()
+        self.assertEqual(written["connectionsCollectedAt"], old)
+        self.assertEqual(len(written["connections"]), 2)
+
+    def test_due_connection_sample_updates_the_separate_snapshot(self):
+        store = self.store(connections=2)
+        old = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        store["connectionsCollectedAt"] = old
+        store["runtimeCounters"] = {"rows": {}}
+        snapshot = {"connections": [{
+            "id": "new-connection",
+            "chains": ["node-manager-out:alice"],
+            "upload": 4,
+            "download": 6,
+            "metadata": {"sourceIP": "198.51.100.10"},
+        }], "uploadTotal": 10, "downloadTotal": 20}
+        with patch.object(traffic, "SPLIT_CONNECTION_STORE", True), \
+             patch.object(traffic, "CONNECTION_SAMPLE_INTERVAL_SECONDS", 5), \
+             patch("singbox.runtime_client.enabled", return_value=True), \
+             patch("singbox.runtime_client.RuntimeClient.counters", return_value={}), \
+             patch.object(traffic, "_apply_native_counters"), \
+             patch.object(traffic, "_archive_inactive_usage"), \
+             patch.object(traffic, "get_user_monitoring_snapshot",
+                          return_value=SimpleNamespace(policies={}, auth_map={})), \
+             patch.object(traffic.singbox_api, "get_connections", return_value=snapshot), \
+             patch.object(traffic, "_last_connection_sample_monotonic",
+                          time.monotonic() - 6):
+            traffic._write_store(store)
+            sampled = traffic._sample_traffic()
+
+        self.assertTrue(sampled[2])
+        with patch.object(traffic, "_read_store", side_effect=AssertionError("unexpected reread")):
+            warm = traffic.get_proxy_connection_count_snapshot()
+        traffic._reset_read_summary_cache()
+        cold = traffic.get_proxy_connection_count_snapshot()
+        self.assertEqual(warm["connections"], 1)
+        self.assertEqual(cold["connections"], warm["connections"])
+        self.assertEqual(cold["collectedAt"], warm["collectedAt"])
+        written = traffic._read_store()
+        self.assertEqual(list(written["connections"]), ["new-connection"])
+        self.assertNotEqual(written["connectionsCollectedAt"], old)
+
+    def test_native_retirement_persist_can_skip_connection_snapshot(self):
+        store = {"users": {}, "connections": {}}
+        snapshot = {"instanceId": "instance", "users": []}
+
+        def finalize(_store, value, _client, persist):
+            persist(_store)
+            return value
+
+        with patch("monitor.runtime_counters.finalize_retirements",
+                   side_effect=finalize), \
+             patch("monitor.runtime_counters.apply_counters"), \
+             patch("runtime_publication.read_aliases", return_value={}), \
+             patch("runtime_history.owners", return_value={}), \
+             patch("runtime_history.usage", return_value={}), \
+             patch.object(traffic, "_write_store") as write:
+            traffic._apply_native_counters(
+                store, snapshot, {}, persist_connections=False
+            )
+
+        write.assert_called_once_with(store, persist_connections=False)
+
     def test_atomic_replacement_with_same_size_and_timestamp_invalidates_summary(self):
         first = self.store(upload=7)
         self.write_external(first)

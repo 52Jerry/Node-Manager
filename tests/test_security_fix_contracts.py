@@ -38,6 +38,27 @@ def test_missing_receipt_stays_unknown_and_invalid_identity_is_generic():
         assert 'never-echo-me' not in response.text
 
 
+def test_legacy_trojan_create_receipt_is_still_readable():
+    from models.request import CreateUserReceiptPayload
+
+    payload = {"userId": "legacy-user", "protocols": ["trojan"]}
+    normalized = CreateUserReceiptPayload.model_validate(payload).model_dump(mode="json")
+    normalized.pop("requireReadiness")
+    with tempfile.TemporaryDirectory() as directory, patch.object(
+        idempotency, "STORE_PATH", Path(directory) / "receipts.json"
+    ):
+        result, _ = idempotency.execute_idempotent(
+            "legacy-key", "create-user", normalized, lambda: {"success": True}
+        )
+        response = TestClient(main.app).post(
+            "/api/agent/operation-receipt",
+            headers={"Authorization": "Bearer test-token"},
+            json={"key": "legacy-key", "operation": "create-user", "payload": payload},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"state": "CONFIRMED", "result": result}
+
+
 @pytest.mark.parametrize('url,bind,cidrs,allowed',[
     ('http://198.51.100.2:8088','0.0.0.0','10.0.0.1/32',False),
     ('https://node.example.com','0.0.0.0','',False),

@@ -1,6 +1,6 @@
 # 原生用户与路由写入队列（r3）
 
-本功能配套定制核心 `1.13.18-niusu-runtime-20261028-r3`，不是上游官方发行版自带的管理 API。需要同时更新核心和 Node Manager；旧的 VLESS 多代发布模式不启用本队列，不自动迁移生产旧代或 WireGuard。
+本功能配套定制核心 `1.13.18-niusu-runtime-20261028-r3`，不是上游官方发行版自带的管理 API。需要同时更新核心和 Node Manager；旧的 VLESS 多代发布模式不启用本队列，也不自动迁移生产旧代。客户 WireGuard 已从 Node Manager 移除。
 
 ## 已接通的链路
 
@@ -8,7 +8,7 @@
 
 普通旧接口仍返回原有成功结构，内部通过 `manager.mutate_config` 排队。同步等待超过 60 秒时返回 HTTP 503、`RUNTIME_TASK_PENDING`、`taskId` 和 `Location`，操作继续执行。应查询任务，重试沿用原 `Idempotency-Key`；不要因超时改用新键重发。一个旧请求中的多次配置变更使用不同序号，避免批量删除等操作错误复用第一笔结果。
 
-复制等携带关联文件的变更独立成批；已经持有配置锁的 revision/维护事务保留原有锁和原子边界，不与普通批次合并。所有这些路径仍使用节点统一配置锁，禁止同时发布两份配置；不把 WireGuard 的独立内核操作混入 sing-box 用户批次。
+复制等携带关联文件的变更独立成批；已经持有配置锁的 revision/维护事务保留原有锁和原子边界，不与普通批次合并。所有这些路径仍使用节点统一配置锁，禁止同时发布两份配置。
 
 默认边界：
 
@@ -104,7 +104,7 @@
 
 Agent 不直接绕过 WAL 调用 routes 接口，而是将用户和路由通过 configuration 一起提交，避免磁盘/注册表与核心漂移。直接调用核心路由接口的工具必须承担同样的文件事务责任。
 
-支持普通认证匹配、route/reject 和独立 direct/SOCKS 出站；不支持动态修改监听/TLS/DNS、默认共享出口、selector/urltest、依赖型出站或复杂 rule-set 拓扑。这些变更会明确拒绝，不回退为重启共享代理。
+支持普通认证匹配、route/reject 和独立 direct/SOCKS 出站；不支持动态修改监听/TLS/DNS、默认共享出口、selector/urltest、依赖型出站或复杂 rule-set 拓扑。这些变更会明确拒绝，不回退为重启共享代理。入站只支持 VLESS / VMess / SOCKS 共享监听上的用户认证表变更。
 
 ## 验证边界
 

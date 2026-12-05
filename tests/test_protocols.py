@@ -158,10 +158,10 @@ class ProtocolGenerationTest(unittest.TestCase):
         link = trojan(sample_data(trojan_password="trojan-secret", trojan_pbk="abc123", trojan_sid="0123456789abcdef"))
         self.assertTrue(link.startswith("trojan://trojan-secret@"))
 
-    def test_generate_all_returns_six_protocols(self):
+    def test_generate_all_returns_five_links(self):
         links = generate_all(sample_data())
         self.assertEqual(set(links.keys()), {
-            "socks5", "bitbrowser", "vless", "socksAcceleration", "vmess", "trojan"
+            "socks5", "bitbrowser", "vless", "socksAcceleration", "vmess"
         })
         for value in links.values():
             self.assertTrue(value)
@@ -171,7 +171,7 @@ class ProtocolGenerationTest(unittest.TestCase):
         links = generate_all(data)
         expected = "[US] 149.52.53.230"
 
-        for key in ("socks5", "vless", "socksAcceleration", "trojan"):
+        for key in ("socks5", "vless", "socksAcceleration"):
             self.assertEqual(unquote(links[key].rsplit("#", 1)[1]), expected)
         self.assertEqual(
             json.loads(base64.b64decode(links["vmess"].split("//", 1)[1]))["ps"],

@@ -15,10 +15,10 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from auth import verify_token
 from config import config
+from models.request import PROVISIONING_PROTOCOLS
 from singbox import manager
 
 router = APIRouter()
-PROTOCOLS = {"vless", "vmess", "socks", "trojan"}
 MAX_FILE = 16 << 20
 OBSERVATION_SECONDS = 3.5
 _deadline = ContextVar("provisioning_observation_deadline", default=None)
@@ -199,7 +199,7 @@ def _generation(inbound: dict, pid: int, watched: dict) -> tuple[int, int, str]:
 
 
 def evaluate(data: dict, protocols: list[str], watched: dict) -> dict:
-    tags = {name: getattr(config.singbox, name + "_tag", name) for name in PROTOCOLS}
+    tags = {name: getattr(config.singbox, name + "_tag", name) for name in PROVISIONING_PROTOCOLS}
     requested = []
     for name in protocols:
         matches = [row for row in data.get("inbounds", []) if row.get("tag") == tags[name]]
@@ -261,7 +261,7 @@ def evaluate(data: dict, protocols: list[str], watched: dict) -> dict:
 
 def readiness(protocols: list[str], expected: dict | None = None) -> dict:
     protocols = sorted(set(protocols))
-    if not protocols or any(name not in PROTOCOLS for name in protocols):
+    if not protocols or any(name not in PROVISIONING_PROTOCOLS for name in protocols):
         raise ValueError("unsupported protocol selection")
     watched = {}
     token = _deadline.set(time.monotonic() + OBSERVATION_SECONDS)
@@ -299,6 +299,6 @@ def provisioning_readiness(response: Response, protocols: str = Query(..., max_l
                            _token: str = Depends(verify_token)):
     response.headers["Cache-Control"] = "no-store"
     values = [value.strip().lower() for value in protocols.split(",")]
-    if not values or any(value not in PROTOCOLS for value in values):
+    if not values or any(value not in PROVISIONING_PROTOCOLS for value in values):
         raise HTTPException(422, "unsupported protocol selection")
     return readiness(values)

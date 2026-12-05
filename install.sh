@@ -416,23 +416,6 @@ else
       "users": [{"name": "node-manager:$TEST_USER_ID", "uuid": "$TEST_USER_UUID"}]
     },
     {
-      "type": "trojan",
-      "tag": "trojan",
-      "listen": "0.0.0.0",
-      "listen_port": 20170,
-      "users": [{"name": "node-manager:$TEST_USER_ID", "password": "$TEST_USER_UUID"}],
-      "tls": {
-        "enabled": true,
-        "server_name": "www.cloudflare.com",
-        "reality": {
-          "enabled": true,
-          "handshake": {"server": "www.cloudflare.com", "server_port": 443},
-          "private_key": "$PRIVATE_KEY",
-          "short_id": ["$SHORT_ID"]
-        }
-      }
-    },
-    {
       "type": "socks",
       "tag": "socks",
       "listen": "0.0.0.0",
@@ -453,10 +436,9 @@ EOF
   TEST_VLESS_URL="vless://$TEST_USER_UUID@$SERVER_IP:20168?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&pbk=$PUBLIC_KEY&sid=$SHORT_ID&sni=www.cloudflare.com&fp=chrome#$TEST_USER_ID"
   TEST_VMESS_JSON="$(jq -nc --arg ps "$TEST_USER_ID" --arg add "$SERVER_IP" --arg id "$TEST_USER_UUID" '{v:"2",ps:$ps,add:$add,port:"20169",id:$id,aid:"0",net:"tcp",type:"none",host:"",path:"",tls:""}')"
   TEST_VMESS_URL="vmess://$(printf '%s' "$TEST_VMESS_JSON" | base64 -w 0)"
-  TEST_TROJAN_URL="trojan://$TEST_USER_UUID@$SERVER_IP:20170?type=tcp&security=reality&pbk=$PUBLIC_KEY&sid=$SHORT_ID&sni=www.cloudflare.com&fp=chrome#$TEST_USER_ID"
 fi
 
-for tag in vless-reality vmess trojan socks; do
+for tag in vless-reality vmess socks; do
   jq -e --arg tag "$tag" '.inbounds[] | select(.tag == $tag)' "$SINGBOX_CONFIG" >/dev/null \
     || fail "required sing-box inbound is missing: $tag"
 done
@@ -570,7 +552,6 @@ singbox:
   vless_tag: "vless-reality"
   vmess_tag: "vmess"
   socks_tag: "socks"
-  trojan_tag: "trojan"
 EOF
 chmod 0640 "$CONFIG_DIR/config.yaml"
 
@@ -599,7 +580,6 @@ log "configuring firewall"
 ufw allow 22/tcp >/dev/null
 ufw allow 20168/tcp >/dev/null
 ufw allow 20169/tcp >/dev/null
-ufw allow 20170/tcp >/dev/null
 ufw allow 5001/tcp >/dev/null
 ufw allow 5001/udp >/dev/null
 IFS=',' read -r -a management_cidrs <<< "$NODE_MANAGER_ALLOWED_CIDRS"
@@ -746,7 +726,6 @@ if [ "$FRESH_SINGBOX_CONFIG" -eq 1 ]; then
 Test user: $TEST_USER_ID
 Test VLESS: $TEST_VLESS_URL
 Test VMess: $TEST_VMESS_URL
-Test Trojan: $TEST_TROJAN_URL
 Test SOCKS5: $SERVER_IP:5001
 Test SOCKS5 username: $TEST_SOCKS_USER
 Test SOCKS5 password: $TEST_SOCKS_PASSWORD

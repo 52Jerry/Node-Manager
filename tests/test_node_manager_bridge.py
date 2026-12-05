@@ -3,7 +3,9 @@ from pathlib import Path
 from unittest import mock
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2] / "Node Manager/node-manager"
+CHECKOUT = Path(__file__).resolve().parents[1]
+ROOT = (CHECKOUT / "node-manager" if (CHECKOUT / "node-manager/singbox/api.py").is_file()
+        else Path(__file__).resolve().parents[2] / "Node Manager/node-manager")
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 

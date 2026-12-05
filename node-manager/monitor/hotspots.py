@@ -18,9 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+from config import config
 from monitor import capacity_counters
 
-INTERVAL = 60.0
+INTERVAL = config.monitoring.hotspot_sample_interval_seconds
 MAX_SOURCES = 16
 MAX_BODY = 16 << 20
 UNIT = re.compile(r"(?:^|/)system\.slice/(?:sing-box(?:-shared)?|niusu-vless-gen-[0-9a-f]{12})\.service(?:\n|$)")
@@ -284,7 +285,6 @@ def start():
     global _thread
     # One owner per host. Secondary agents use separate HTTP ports and must
     # not each scan all the same cores; operators may explicitly override.
-    from config import config
     default = '1' if config.server.port == 8088 else '0'
     if os.environ.get('NODE_MANAGER_HOTSPOT_MONITOR_ENABLED', default) != '1':
         return

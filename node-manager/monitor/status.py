@@ -58,16 +58,14 @@ def get_proxy_connections() -> int:
     # connection set. Reading its snapshot keeps heartbeats responsive when
     # many rolling generations would make a fresh API merge expensive.
     try:
-        from monitor.traffic import _read_store
+        from monitor.traffic import get_proxy_connection_count_snapshot
 
-        # The collector writes the file atomically. Avoid its in-process lock:
-        # a large persistence pass can hold that lock longer than the control
-        # plane's heartbeat timeout.
-        store = _read_store()
-        if store.get("collectedAt") is not None:
-            return sum(1 for item in store.get("connections", {}).values()
-                       if item.get("online", True))
-    except (OSError, ValueError):
+        snapshot = get_proxy_connection_count_snapshot()
+        count = snapshot.get("connections")
+        collected_at = snapshot.get("collectedAt")
+        if type(count) is int and count >= 0 and collected_at is not None:
+            return count
+    except (OSError, ValueError, TypeError, KeyError):
         pass
     snapshot = singbox_api.get_connections()
     connections = snapshot.get("connections") if isinstance(snapshot, dict) else None

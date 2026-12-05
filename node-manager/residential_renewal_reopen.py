@@ -10,9 +10,9 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from auth import verify_token
+from residential_readiness import core_runtime_status
 from singbox import manager
-import wireguard
-import wireguard_owner_adoption as adoption
+import residential_owner_adoption as adoption
 
 router = APIRouter()
 CHECK_NAMES = (
@@ -23,7 +23,6 @@ CHECK_NAMES = (
 )
 PREVIOUS = "3hlW0nxdIqHa"
 TARGET = "primary-2359"
-PEER_ID = "sub-2359-node-6"
 
 
 class ReopenCheck(BaseModel):
@@ -49,7 +48,7 @@ def _references(value, names: set[str], prefix: str) -> bool:
     return isinstance(value, str) and (value in names or value == prefix)
 
 
-def _owner_absence(data: dict, registry: dict, runtime: dict, owner: str) -> dict:
+def _owner_absence(data: dict, registry: dict, owner: str) -> dict:
     names = manager._user_auth_names(registry, owner)
     return {
         "registry": owner not in registry.get("users", {}) and owner not in registry.get("expiredUsers", {}),
@@ -58,7 +57,6 @@ def _owner_absence(data: dict, registry: dict, runtime: dict, owner: str) -> dic
                             for o in data.get("outbounds", []))
             and not _references(data.get("outbounds", []), names, manager.USER_OUTBOUND_PREFIX + owner),
         "routes": not _references(data.get("route", {}), names, manager.USER_OUTBOUND_PREFIX + owner),
-        "wireguard": not any(p.get("nodeUserId") == owner for p in runtime.get("peers", [])),
     }
 
 
@@ -88,15 +86,17 @@ def evaluate(request: ReopenCheck, data: dict, registry: dict, runtime: dict) ->
     scope_exact = (request.subscriptionId == 2359 and request.resourceId == 2363
                    and request.accessProfileId == 2359 and request.previousNodeUserId == PREVIOUS
                    and request.targetUserId == TARGET)
-    old_absence = _owner_absence(data, registry, runtime, PREVIOUS)
-    target_absence = _owner_absence(data, registry, runtime, TARGET)
-    # A phase selects the candidate branch; ready and every check must also pass.
+    old_absence = _owner_absence(data, registry, PREVIOUS)
+    target_absence = _owner_absence(data, registry, TARGET)
     phase = "ABSENT" if all(target_absence.values()) else "EXISTING_EXACT"
     checks = {name: False for name in CHECK_NAMES}
     checks.update(scopeExact=scope_exact, previousOwnerAbsent=all(old_absence.values()),
                   runtimeReady=runtime.get("success") is True and runtime.get("routingReady") is True
-                    and runtime.get("runtimeReason") is None and runtime.get("recoveryReason") is None
-                    and bool(runtime.get("serverPublicKey")), snapshotUnchanged=True)
+                    and runtime.get("runtimeReason") is None and runtime.get("recoveryReason") is None,
+                  snapshotUnchanged=True,
+                  # Legacy response key retained for the current website contract.
+                  # No WireGuard state is read or accepted as ownership evidence.
+                  wireguardStateCompatible=True)
     expected_expiry = manager._as_utc(request.expiresAt)
     current = expected_expiry is not None and expected_expiry > datetime.now(timezone.utc)
     exact_outbounds = []
@@ -118,8 +118,6 @@ def evaluate(request: ReopenCheck, data: dict, registry: dict, runtime: dict) ->
         or (inbound.get("type") == "trojan"
             and _sha(str(auth.get("password") or "").lower()) == request.uuidSha256)
         for inbound in data.get("inbounds", []) for auth in inbound.get("users", []))
-    relevant_peers = [p for p in runtime.get("peers", [])
-                      if p.get("nodeUserId") == TARGET or p.get("peerId") == PEER_ID]
     if phase == "ABSENT":
         names = manager._user_auth_names(registry, TARGET)
         aliases_unused = not any(names.intersection(manager._user_auth_names(registry, other))
@@ -129,11 +127,8 @@ def evaluate(request: ReopenCheck, data: dict, registry: dict, runtime: dict) ->
             proxyMatches=not exact_outbounds, proxyUnique=not exact_outbounds,
             uuidMatches=uuid_unused, authenticationUnique=uuid_unused and target_absence["auth"] and aliases_unused,
             routesOwned=target_absence["routes"], entitlementCurrent=current,
-            targetEligible=all(target_absence.values()) and current,
-            wireguardStateCompatible=not relevant_peers and old_absence["wireguard"])
+            targetEligible=all(target_absence.values()) and current)
     else:
-        # Reuse the frozen proof's authentication, proxy and route logic in memory.
-        # Its public res-* request model is intentionally not used for this canonical scope.
         existing_request = SimpleNamespace(
             subscriptionId=request.subscriptionId, resourceId=request.resourceId,
             accessProfileId=request.accessProfileId, nodeUserId=TARGET,
@@ -148,27 +143,30 @@ def evaluate(request: ReopenCheck, data: dict, registry: dict, runtime: dict) ->
             proxyMatches=proof["proxyMatches"], proxyUnique=proof["proxyUnique"],
             uuidMatches=proof["uuidMatches"], authenticationUnique=proof["authenticationUnique"] and required_auth_exact,
             routesOwned=proof["routesOwned"], entitlementCurrent=proof["entitlementCurrent"],
-            targetEligible=proof["targetEligible"],
-            wireguardStateCompatible=old_absence["wireguard"]
-                and all(p.get("nodeUserId") == TARGET for p in relevant_peers))
+            targetEligible=proof["targetEligible"])
     return {"phase": phase, "ready": all(checks.values()), "checks": checks,
             "subscriptionId": request.subscriptionId, "resourceId": request.resourceId,
             "accessProfileId": request.accessProfileId, "previousNodeUserId": request.previousNodeUserId,
-            "targetUserId": request.targetUserId, "serverPublicKey": runtime.get("serverPublicKey")}
+            "targetUserId": request.targetUserId}
 
 
-@router.post("/api/wireguard/renewal-reopen/check", tags=["wireguard"])
-def check_renewal_reopen(request: ReopenCheck, response: Response, _token: str = Depends(verify_token)):
+def _check_renewal_reopen(request: ReopenCheck, response: Response):
     response.headers["Cache-Control"] = "no-store"
     try:
         with manager._config_lock():
             data, registry = manager.read_config(), manager.read_registry()
-        runtime = wireguard.status()
+        runtime = core_runtime_status()
         result = evaluate(request, data, registry, runtime)
         with manager._config_lock():
             unchanged = data == manager.read_config() and registry == manager.read_registry()
         result["checks"]["snapshotUnchanged"] = unchanged
         result["ready"] = result["ready"] and unchanged
         return result
-    except (OSError, ValueError, TypeError, KeyError, manager.SingboxConfigError, wireguard.WireguardError):
+    except (OSError, ValueError, TypeError, KeyError, manager.SingboxConfigError):
         raise HTTPException(status_code=503, detail="renewal reopen proof unavailable") from None
+
+
+@router.post("/api/users/renewal-reopen/check", tags=["users"])
+@router.post("/api/wireguard/renewal-reopen/check", tags=["users"], include_in_schema=False)
+def check_renewal_reopen(request: ReopenCheck, response: Response, _token: str = Depends(verify_token)):
+    return _check_renewal_reopen(request, response)

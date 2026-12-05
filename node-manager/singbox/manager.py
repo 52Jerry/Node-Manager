@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from config import config
+from models.request import PROVISIONING_PROTOCOLS
 from protocols import (
     ProtocolData,
     bitbrowser,
@@ -264,98 +265,6 @@ def migrate_user_expirations() -> int:
             metadata["createdAt"] = _iso(fallback_created_at)
             changed += 1
         return changed
-
-    return mutate_config(apply)
-
-
-def recover_wireguard_user_metadata(user_expirations: dict[str, datetime]) -> int:
-    """Recover registry rows for legacy users proven by their live config.
-
-    WireGuard reconciliation supplies the authoritative subscription expiry,
-    but recovery is allowed only when the same user identity already exists in
-    a managed inbound and owns an exact residential SOCKS outbound. Existing
-    registry rows are never changed here, including suspended or blocked rows.
-    """
-    if not isinstance(user_expirations, dict) or not user_expirations:
-        return 0
-
-    normalized: dict[str, datetime] = {}
-    now = datetime.now(timezone.utc)
-    for raw_user_id, raw_expiry in user_expirations.items():
-        user_id = str(raw_user_id or "").strip()
-        expires_at = _as_utc(raw_expiry)
-        if not user_id or expires_at is None or expires_at <= now:
-            raise SingboxConfigError("legacy WireGuard user recovery requires a future expiration")
-        normalized[user_id] = expires_at
-
-    def apply(data: dict[str, Any], registry: dict[str, Any]) -> int:
-        users = registry.setdefault("users", {})
-        if not isinstance(users, dict):
-            raise SingboxConfigError("the user registry has an invalid structure")
-
-        outbounds = {
-            str(item.get("tag")): item
-            for item in data.get("outbounds", [])
-            if isinstance(item, dict) and item.get("tag")
-        }
-        recovered = 0
-        for user_id, expires_at in normalized.items():
-            existing = users.get(user_id)
-            if user_id in users:
-                if not isinstance(existing, dict):
-                    raise SingboxConfigError("the user registry has an invalid user entry")
-                if _as_utc(existing.get("expiresAt")) is not None:
-                    continue
-                if (existing.get("accessEnabled") is False
-                        or any(existing.get(flag) for flag in (
-                            ACCESS_BLOCKED_KEY,
-                            EXPIRATION_BLOCKED_KEY,
-                            ENFORCEMENT_TRAFFIC_KEY,
-                        ))):
-                    continue
-
-            auth_names = {_auth_name(user_id), user_id}
-            matching_users = [
-                auth_user
-                for inbound in data.get("inbounds", [])
-                if isinstance(inbound, dict)
-                and inbound.get("tag") in {
-                    config.singbox.vless_tag,
-                    config.singbox.vmess_tag,
-                    config.singbox.socks_tag,
-                }
-                for auth_user in inbound.get("users", [])
-                if isinstance(auth_user, dict)
-                and (auth_user.get("name") in auth_names
-                     or auth_user.get("username") in auth_names)
-            ]
-            if not matching_users:
-                raise SingboxConfigError("legacy WireGuard user is absent from managed inbounds")
-
-            outbound = outbounds.get(USER_OUTBOUND_PREFIX + user_id)
-            server = str((outbound or {}).get("server") or "").strip()
-            port = (outbound or {}).get("server_port")
-            if (not isinstance(outbound, dict) or outbound.get("type") != "socks"
-                    or not server or not isinstance(port, int) or isinstance(port, bool)
-                    or not 1 <= port <= 65535):
-                raise SingboxConfigError("legacy WireGuard user has no residential SOCKS outbound")
-
-            socks_username = next(
-                (str(item.get("username")) for item in matching_users if item.get("username")),
-                None,
-            )
-            metadata = existing if isinstance(existing, dict) else {}
-            metadata.setdefault("socksUsername", socks_username)
-            metadata.setdefault("createdAt", _iso(now))
-            metadata["expiresAt"] = _iso(expires_at)
-            metadata.setdefault("accessEnabled", True)
-            metadata.setdefault("sourceIp", server)
-            metadata.setdefault("sourceAddress", server)
-            metadata.setdefault("sourcePort", port)
-            users[user_id] = metadata
-            recovered += 1
-            _audit("user.registry.recover.wireguard", user_id, expiresAt=_iso(expires_at))
-        return recovered
 
     return mutate_config(apply)
 
@@ -1339,6 +1248,7 @@ def build_protocol_info(
         data,
         protocol_id=user_uuid or user_id,
         include_original=include_original and socks is not None,
+        include_trojan=trojan_inbound is not None,
     )
     if include_original and proxy is not None:
         upstream_server = str(
@@ -1397,6 +1307,8 @@ def create_user(
     expires_at: datetime | None = None,
     require_readiness: bool = False,
 ) -> dict[str, Any]:
+    if not protocols or any(protocol not in PROVISIONING_PROTOCOLS for protocol in protocols):
+        raise SingboxConfigError("supported provisioning protocols: vless, vmess, socks")
     # B1: 优先使用 Control Plane 指定的 UUID，确保多节点共享同一凭据。
     # 传入时严格校验格式，未传时回退到随机生成（保持向后兼容）。
     if user_uuid:
@@ -1460,12 +1372,6 @@ def create_user(
             inbound["users"].append({"name": auth_name, "uuid": user_uuid})
             response["vmess"] = _vmess_connection(user_id, user_uuid, inbound)
 
-        if "trojan" in protocols:
-            # 第 6 种协议：Trojan 用 password 认证，复用 user_uuid 作为 password
-            inbound = _find_inbound(data, config.singbox.trojan_tag)
-            inbound["users"].append({"name": auth_name, "password": user_uuid})
-            response["trojan"] = _trojan_connection(user_id, user_uuid, inbound)
-
         if "socks" in protocols:
             inbound = _find_inbound(data, config.singbox.socks_tag)
             inbound["users"].append(
@@ -1487,10 +1393,6 @@ def create_user(
             (item for item in data.get("inbounds", [])
              if item.get("tag") == config.singbox.vmess_tag), None
         )
-        trojan_inbound = next(
-            (item for item in data.get("inbounds", [])
-             if item.get("tag") == config.singbox.trojan_tag), None
-        )
         socks_inbound = next(
             (item for item in data.get("inbounds", [])
              if item.get("tag") == config.singbox.socks_tag), None
@@ -1501,27 +1403,23 @@ def create_user(
             response["socks"],
             vless_inbound=vless_inbound,
             vmess_inbound=vmess_inbound,
-            trojan_inbound=trojan_inbound,
             socks_inbound=socks_inbound,
             include_original=proxy is not None,
             enabled_protocols=set(protocols),
             proxy=proxy,
         )
-        # 兼容链接与结构化参数统一使用同一个加速地址：legacy vless/vmess/trojan
+        # 兼容链接与结构化参数统一使用同一个加速地址。
         # 直接复用 protocolsAll 的生成结果，避免两套逻辑产生差异。
         if response["protocolsAll"].get("vless"):
             response["vless"] = response["protocolsAll"]["vless"]
         if response["protocolsAll"].get("vmess"):
             response["vmess"] = response["protocolsAll"]["vmess"]
-        if response["protocolsAll"].get("trojan"):
-            response["trojan"] = response["protocolsAll"]["trojan"]
         response["protocolInfo"] = build_protocol_info(
             user_id,
             user_uuid,
             response["socks"],
             vless_inbound=vless_inbound,
             vmess_inbound=vmess_inbound,
-            trojan_inbound=trojan_inbound,
             socks_inbound=socks_inbound,
             include_original=proxy is not None,
             proxy=proxy,
@@ -1553,9 +1451,8 @@ def create_user(
 def migrate_residential_ownership(payload: dict[str, Any]) -> dict[str, Any]:
     """Transfer a proven legacy owner without a delete/create availability gap.
 
-    Keep this inside one mutate_config transaction: WireGuard snapshots take the
-    same configuration lock, so they see either the old owner or the new owner.
-    Existing WireGuard peers are deliberately not adopted by a different user.
+    Keep this inside one mutate_config transaction so ownership readers see
+    either the old owner or the new owner, never a partial transfer.
     """
     from models.request import MigrateResidentialOwnershipRequest
 
@@ -3322,9 +3219,9 @@ def get_user_connection(user_id: str, inspect_suspended: bool = False) -> dict[s
                 protocols.append("vmess")
                 response["vmess"] = _vmess_connection(user_id, vmess_uuid, inbound)
         elif tag == config.singbox.trojan_tag:
-            trojan_inbound = inbound
             user = snapshot.find(inbound, _legacy_auth_names(user_id))
             if user:
+                trojan_inbound = inbound
                 # Trojan 用 password 认证；回退到 user_uuid 保持单凭据体验
                 trojan_password = str(user.get("password") or user_uuid or "")
                 protocols.append("trojan")

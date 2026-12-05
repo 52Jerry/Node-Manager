@@ -22,8 +22,7 @@ SOCKS usernames that equal the old identity, outbound tags and route references
 under one configuration lock and one reload. VLESS/VMess/Trojan credentials rotate
 to `targetUuid`; local SOCKS passwords and explicit custom usernames are retained.
 Purchased expiration replaces the old expiration; only an expiration block is
-removed. Access/traffic policy blocks cause rejection. WireGuard peers are not
-reassigned: subsequent reconciliation must provision peers for the new owner.
+removed. Access/traffic policy blocks cause rejection.
 
 Response includes `success`, `userId`, `sourceUserId`, `resourceId`, `subscriptionId`,
 `uuid`, `expiresAt`, `migrated`. The first success has `migrated=true`; a live-verified
@@ -32,5 +31,5 @@ The registry stores a non-secret migration proof; idempotency storage contains o
 a request fingerprint. Validation errors do not echo proxy credentials. Runtime
 reload failure restores the prior registry through the standard mutation transaction.
 
-This endpoint does not move historical traffic store entries or transfer existing
-WireGuard peer ownership. It does not operate on flux_agent.
+This endpoint does not move historical traffic store entries. It does not operate
+on flux_agent.

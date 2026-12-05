@@ -222,21 +222,21 @@ class ManagerTestCase(unittest.TestCase):
         self.assertEqual(before, (self.config_path.read_bytes(), self.registry_path.read_bytes()))
 
     def test_credential_rotation_updates_all_protocol_credentials_atomically(self):
+        created = manager.create_user(
+            "rotate-user",
+            ["vless", "vmess", "socks"],
+            socks_username="old-account",
+            socks_password="old-password",
+        )
         config_data = manager.read_config()
         config_data["inbounds"].append({
             "type": "trojan",
             "tag": "trojan",
             "listen_port": 20170,
             "tls": json.loads(json.dumps(config_data["inbounds"][0]["tls"])),
-            "users": [],
+            "users": [{"name": "node-manager:rotate-user", "password": created["uuid"]}],
         })
         self._write_config(config_data)
-        created = manager.create_user(
-            "rotate-user",
-            ["vless", "vmess", "trojan", "socks"],
-            socks_username="old-account",
-            socks_password="old-password",
-        )
         rotated_uuid = "22222222-2222-4222-8222-222222222222"
 
         manager.bind_proxy(
@@ -275,6 +275,8 @@ class ManagerTestCase(unittest.TestCase):
         )
         connection = manager.get_user_connection("rotate-user")
         self.assertEqual(connection["uuid"], rotated_uuid)
+        self.assertIn("trojan", connection["protocols"])
+        self.assertEqual(connection["protocolInfo"]["trojanPort"], 20170)
         self.assertNotEqual(connection["vless"], created["vless"])
         self.assertNotEqual(connection["vmess"], created["vmess"])
 
@@ -1340,6 +1342,35 @@ class ApiTestCase(unittest.TestCase):
     def _write_config(self, data):
         self.config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
+    def test_new_provisioning_rejects_trojan_before_writing_config(self):
+        headers = {"Authorization": "Bearer test-token", "Idempotency-Key": "retired-protocol"}
+        request = {"userId": "retired-protocol", "protocols": ["socks", "trojan"]}
+        before = self.config_path.read_bytes()
+        responses = (
+            self.client.post("/api/user/create", headers=headers, json=request),
+            self.client.post("/api/singbox/tasks", headers=headers, json={
+                "commands": [{"action": "create", "user": request}],
+            }),
+            self.client.get("/api/singbox/provisioning-readiness?protocols=trojan", headers=headers),
+        )
+        for response in responses:
+            self.assertEqual(response.status_code, 422, response.text)
+        with self.assertRaisesRegex(manager.SingboxConfigError, "supported provisioning protocols"):
+            manager.create_user(request["userId"], request["protocols"])
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertFalse(self.registry_path.exists())
+        self.write_mock.assert_not_called()
+
+    def test_public_residential_templates_offer_three_acceleration_protocols(self):
+        response = self.client.post("/api/residential/protocols", headers={
+            "Authorization": "Bearer test-token",
+        }, json={"ip": "198.51.100.20", "port": 1080, "countryCode": "US"})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(set(body["protocolsAll"]),
+                         {"socks5", "bitbrowser", "vless", "vmess", "socksAcceleration"})
+        self.assertFalse(any(key.startswith("trojan") for key in body["protocolInfo"]))
+
     def test_bind_proxy_endpoint_syncs_credentials_and_accepts_later_edits(self):
         headers = {"Authorization": "Bearer test-token"}
         manager.create_user("credential-api", ["vless", "socks"],
@@ -1452,6 +1483,28 @@ class ApiTestCase(unittest.TestCase):
             [item["userId"] for item in response.json()["items"]],
             ["sort-z", "sort-a"],
         )
+
+    def test_user_list_projects_traffic_only_for_the_returned_page(self):
+        headers = {"Authorization": "Bearer test-token"}
+        for user_id in ("page-c", "page-a", "page-b"):
+            response = self.client.post(
+                "/api/user/create",
+                headers=headers,
+                json={"userId": user_id, "protocols": ["socks"]},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+        with patch.object(
+            main, "get_user_traffic_store_snapshot",
+            wraps=main.get_user_traffic_store_snapshot,
+        ) as snapshot:
+            response = self.client.get(
+                "/api/users?page=1&pageSize=1&sort=userIdAsc", headers=headers
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([item["userId"] for item in response.json()["items"]],
+                         ["page-a"])
+        snapshot.assert_called_once_with(["page-a"])
 
     def test_fixed_cycle_reset_is_idempotent_and_preserves_expiry_policy_and_baselines(self):
         headers = {"Authorization": "Bearer test-token", "Idempotency-Key": "cycle-1"}
@@ -2172,20 +2225,25 @@ class StatusTestCase(unittest.TestCase):
             self.assertEqual(status_monitor.get_system_connections(), 0)
 
     def test_proxy_connections_are_counted_from_clash_api(self):
-        with patch.object(
+        with (patch.object(
+            traffic, "get_proxy_connection_count_snapshot",
+            return_value={"connections": None, "collectedAt": None},
+        ), patch.object(
             status_monitor.singbox_api,
             "get_connections",
             return_value={"connections": [{"id": "a"}, {"id": "b"}]},
-        ):
+        )):
             self.assertEqual(status_monitor.get_proxy_connections(), 2)
 
     def test_proxy_connections_use_collector_snapshot_for_heartbeat(self):
         with (patch.object(
-            traffic, "_read_store",
-            return_value={"collectedAt": "2026-10-27T09:00:00Z", "connections": {
-                "a": {"online": True}, "b": {"online": False}, "c": {"online": True}}},
-        ), patch.object(status_monitor.singbox_api, "get_connections",
-                        side_effect=AssertionError("live merge must not run"))):
+            traffic, "get_proxy_connection_count_snapshot",
+            return_value={"connections": 2,
+                          "collectedAt": "2026-10-27T09:00:00Z"},
+        ), patch.object(traffic, "_read_store",
+                        side_effect=AssertionError("full store must not be parsed")),
+                patch.object(status_monitor.singbox_api, "get_connections",
+                             side_effect=AssertionError("live merge must not run"))):
             self.assertEqual(status_monitor.get_proxy_connections(), 2)
 
 
@@ -3089,6 +3147,72 @@ class MonitoringConfigTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "between 1 and 3600"):
                         config_module.load_config()
 
+    def test_hotspot_interval_is_bounded_and_independent_of_billing_samples(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.yaml"
+            for value in (30, 3600):
+                config_path.write_text(
+                    f"node:\n  host: 192.0.2.10\nmonitoring:\n"
+                    f"  hotspot_sample_interval_seconds: {value}\n",
+                    encoding="utf-8",
+                )
+                with self.subTest(value=value), patch.dict(
+                    os.environ, {"NODE_MANAGER_CONFIG": str(config_path)}
+                ):
+                    loaded = config_module.load_config()
+                self.assertEqual(
+                    loaded.monitoring.hotspot_sample_interval_seconds, value
+                )
+
+            for value in (29.99, 3600.01):
+                config_path.write_text(
+                    f"node:\n  host: 192.0.2.10\nmonitoring:\n"
+                    f"  hotspot_sample_interval_seconds: {value}\n",
+                    encoding="utf-8",
+                )
+                with self.subTest(value=value), patch.dict(
+                    os.environ, {"NODE_MANAGER_CONFIG": str(config_path)}
+                ):
+                    with self.assertRaisesRegex(ValueError, "between 30 and 3600"):
+                        config_module.load_config()
+
+    def test_connection_store_split_and_interval_are_validated(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.yaml"
+            config_path.write_text(
+                "node:\n  host: 192.0.2.10\nmonitoring:\n"
+                "  split_connection_store: true\n"
+                "  connection_sample_interval_seconds: 5\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"NODE_MANAGER_CONFIG": str(config_path)}):
+                loaded = config_module.load_config()
+            self.assertTrue(loaded.monitoring.split_connection_store)
+            self.assertEqual(
+                loaded.monitoring.connection_sample_interval_seconds, 5
+            )
+
+            for value in (1.99, 300.01):
+                config_path.write_text(
+                    f"node:\n  host: 192.0.2.10\nmonitoring:\n"
+                    f"  connection_sample_interval_seconds: {value}\n",
+                    encoding="utf-8",
+                )
+                with self.subTest(value=value), patch.dict(
+                    os.environ, {"NODE_MANAGER_CONFIG": str(config_path)}
+                ):
+                    with self.assertRaisesRegex(ValueError, "between 2 and 300"):
+                        config_module.load_config()
+
+            config_path.write_text(
+                "node:\n  host: 192.0.2.10\nmonitoring:\n"
+                "  split_connection_store: \"yes\"\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"NODE_MANAGER_CONFIG": str(config_path)}):
+                with self.assertRaisesRegex(ValueError, "YAML boolean"):
+                    config_module.load_config()
+
 
 class NodeIdentityTest(unittest.TestCase):
     def test_default_node_id_is_stable_and_distinguishes_same_hostname(self):
@@ -3136,6 +3260,11 @@ class InstallerContractTest(unittest.TestCase):
             "printf 'X-Registration-Token: %s\\n' \"$registration_token\" > \"$header_file\"",
             self.installer,
         )
+
+    def test_installer_bootstraps_three_proxy_protocols(self):
+        self.assertIn("for tag in vless-reality vmess socks; do", self.installer)
+        self.assertNotIn('"type": "trojan"', self.installer)
+        self.assertNotIn("ufw allow 20170/tcp", self.installer)
 
     def test_installer_is_valid_bash_syntax(self):
         bash = shutil.which("bash")

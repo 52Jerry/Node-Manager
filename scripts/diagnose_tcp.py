@@ -88,7 +88,7 @@ def summarize(before, after):
 def measure(role, interval=10, samples=3):
     result = {"role": role, "passiveOnly": True, "samples": [],
               "limits": ["TCP segment ratios are not packet loss rates", "leg counters include only surviving sampled connections",
-                         "WireGuard UDP loss and short-lived TCP connections require separate evidence"]}
+                         "Tunnel and short-lived TCP loss require separate evidence"]}
     before, tcp = read_sockets(role), host_tcp()
     for _ in range(samples):
         start = time.monotonic()

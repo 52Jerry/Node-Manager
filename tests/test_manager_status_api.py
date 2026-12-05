@@ -288,7 +288,6 @@ class ManagerStatusApiTests(unittest.TestCase):
 
     def test_shutdown_hook_stops_the_status_sampler(self):
         with patch.object(main, "stop_status_sampler") as stop_status, \
-             patch.object(main, "stop_reconciler"), \
              patch.object(main, "stop_expiration_scheduler"), \
              patch.object(main, "stop_health_checker"), \
              patch.object(main, "stop_traffic_collector"), \
@@ -306,8 +305,7 @@ class ManagerStatusApiTests(unittest.TestCase):
              patch.object(main, "start_traffic_collector"), \
              patch.object(main, "start_status_sampler") as start_status, \
              patch.object(main, "start_health_checker"), \
-             patch.object(main, "start_expiration_scheduler"), \
-             patch.object(main, "start_reconciler"):
+             patch.object(main, "start_expiration_scheduler"):
             main.startup_tasks()
         recovery.assert_called_once_with()
         start_status.assert_called_once_with()

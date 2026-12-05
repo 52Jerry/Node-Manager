@@ -134,7 +134,11 @@ def test_unknown_user_not_invented_from_snat_ip():
 
 def test_stale_cache_read_never_fetches_or_blocks_on_sample():
     monitor = hs.Hotspots()
-    monitor.value.update(sampleTime=(datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat(), complete=True)
+    monitor.value.update(
+        sampleTime=(datetime.now(timezone.utc)
+                    - timedelta(seconds=hs.INTERVAL * 3 + 1)).isoformat(),
+        complete=True,
+    )
     monitor.sampling.acquire()
     try:
         assert not monitor.sample(discover_fn=lambda: pytest.fail('must not discover'))

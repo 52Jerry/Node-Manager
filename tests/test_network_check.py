@@ -99,18 +99,12 @@ class NetworkCheckResultTest(unittest.TestCase):
 class RequiredPortsTest(unittest.TestCase):
     """B6: 确保所有必需端口都被声明。"""
 
-    def test_all_six_protocols_covered(self):
+    def test_all_default_listeners_covered(self):
         names = {entry[0] for entry in REQUIRED_PORTS}
         self.assertEqual(
             names,
-            {"vless", "vmess", "trojan", "socks", "manager", "clash_api"},
+            {"vless", "vmess", "socks", "manager", "clash_api"},
         )
-
-    def test_trojan_port_present(self):
-        trojan_entries = [e for e in REQUIRED_PORTS if e[0] == "trojan"]
-        self.assertEqual(len(trojan_entries), 1)
-        self.assertEqual(trojan_entries[0][1], 20170)
-        self.assertEqual(trojan_entries[0][2], "tcp")
 
 
 class RunNetworkCheckTest(unittest.TestCase):

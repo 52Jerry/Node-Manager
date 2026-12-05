@@ -10,8 +10,8 @@ from pydantic import BaseModel, Field
 
 from auth import verify_token
 from config import config
+from residential_readiness import core_runtime_status
 from singbox import manager
-import wireguard
 
 router = APIRouter()
 
@@ -37,9 +37,14 @@ def _owner_present(data: dict, registry: dict, discovered: set, user_id: str) ->
                    for o in data.get("outbounds", [])))
 
 
+def _target_eligible(user: dict) -> bool:
+    return (user.get("accessEnabled") is not False
+            and not any(user.get(key) is True for key in (
+                "accessBlocked", "enforcementTrafficBlocked", "expirationBlocked")))
+
+
 def evaluate(request: AdoptionCheck, data: dict, registry: dict, runtime: dict) -> dict:
     target = request.nodeUserId
-    users = registry.get("users", {})
     user = manager._registry_user(registry, target)
     names = manager._user_auth_names(registry, target)
     discovered = manager._discover_user_ids(data, registry)
@@ -121,7 +126,6 @@ def evaluate(request: AdoptionCheck, data: dict, registry: dict, runtime: dict) 
         if set(rule.get("auth_user") or []).intersection(names) and rule.get("outbound") != target_tag:
             routes_owned = False
         if rule.get("rules"):
-            # Generated owner routes are flat; ambiguous nested ownership is refused.
             rendered = json.dumps(rule, separators=(",", ":"))
             if target_tag in rendered or any(name in rendered for name in names):
                 routes_owned = False
@@ -133,13 +137,6 @@ def evaluate(request: AdoptionCheck, data: dict, registry: dict, runtime: dict) 
     now = datetime.now(timezone.utc)
     expected_expiry = manager._as_utc(request.expiresAt)
     user_expiry = manager._as_utc(user.get("expiresAt"))
-    eligible = False
-    try:
-        wireguard._binding_from_snapshot(target, expected_expiry, registry,
-                                         wireguard._outbounds_by_tag(data), now)
-        eligible = not user.get("accessBlocked")
-    except (wireguard.WireguardError, ValueError, TypeError, KeyError, manager.SingboxConfigError):
-        pass
     checks = {
         "targetPresent": target in discovered and bool(user),
         "previousOwnerAbsentOrTarget": request.previousNodeUserId == target or not _owner_present(
@@ -157,30 +154,33 @@ def evaluate(request: AdoptionCheck, data: dict, registry: dict, runtime: dict) 
         "routesOwned": routes_owned,
         "entitlementCurrent": expected_expiry is not None and expected_expiry > now
             and user_expiry is not None and user_expiry >= expected_expiry,
-        "targetEligible": eligible,
+        "targetEligible": _target_eligible(user),
         "runtimeReady": runtime.get("success") is True and runtime.get("routingReady") is True
-            and runtime.get("runtimeReason") is None and runtime.get("recoveryReason") is None
-            and bool(runtime.get("serverPublicKey")),
+            and runtime.get("runtimeReason") is None and runtime.get("recoveryReason") is None,
     }
     return {"ready": all(checks.values()), "checks": checks,
             "subscriptionId": request.subscriptionId, "resourceId": request.resourceId,
             "accessProfileId": request.accessProfileId, "nodeUserId": target,
-            "previousNodeUserId": request.previousNodeUserId,
-            "serverPublicKey": runtime.get("serverPublicKey")}
+            "previousNodeUserId": request.previousNodeUserId}
 
 
-@router.post("/api/wireguard/owner-adoption/check", tags=["wireguard"])
-def check_owner_adoption(request: AdoptionCheck, response: Response, _token: str = Depends(verify_token)):
+def _check_owner_adoption(request: AdoptionCheck, response: Response):
     response.headers["Cache-Control"] = "no-store"
     try:
         with manager._config_lock():
             data, registry = manager.read_config(), manager.read_registry()
-        runtime = wireguard.status()
+        runtime = core_runtime_status()
         result = evaluate(request, data, registry, runtime)
         with manager._config_lock():
             unchanged = data == manager.read_config() and registry == manager.read_registry()
         result["checks"]["snapshotUnchanged"] = unchanged
         result["ready"] = result["ready"] and unchanged
         return result
-    except (OSError, ValueError, TypeError, KeyError, manager.SingboxConfigError, wireguard.WireguardError):
+    except (OSError, ValueError, TypeError, KeyError, manager.SingboxConfigError):
         raise HTTPException(status_code=503, detail="owner adoption proof unavailable") from None
+
+
+@router.post("/api/users/owner-adoption/check", tags=["users"])
+@router.post("/api/wireguard/owner-adoption/check", tags=["users"], include_in_schema=False)
+def check_owner_adoption(request: AdoptionCheck, response: Response, _token: str = Depends(verify_token)):
+    return _check_owner_adoption(request, response)

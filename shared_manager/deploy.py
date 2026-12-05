@@ -87,15 +87,14 @@ def prepare(source: Path, root: Path, binary: Path, panel_host: str, proxy_host:
              "server": {"port": 8089}, "security": {"token": token, "allowed_cidrs": "127.0.0.1/32"},
              "singbox": {"config": str(root / "config/sing-box.json"), "binary": str(root / "bin/sing-box"),
                          "service": "sing-box-shared", "api_port": 9091, "api_secret": core["experimental"]["clash_api"]["secret"]},
-             "monitoring": {"health_check_interval_seconds": 0, "traffic_sample_interval_seconds": 2}, "wireguard": {"enabled": False}}
+             "monitoring": {"health_check_interval_seconds": 0, "traffic_sample_interval_seconds": 2}}
     # JSON is a strict YAML subset, read by the existing agent YAML loader.
     write(root / "state/agent.yaml", json.dumps(agent, ensure_ascii=False, indent=2) + "\n")
     write(root / "state/agent.env", env_text({
         "NODE_MANAGER_CONFIG": root / "state/agent.yaml", "NODE_MANAGER_CONFIG_LOCK": root / "state/agent/config.lock",
         "NODE_MANAGER_USER_REGISTRY": root / "state/agent/users.json", "NODE_MANAGER_TRAFFIC_STORE": root / "state/agent/traffic.json",
         "NODE_MANAGER_IDEMPOTENCY_STORE": root / "state/agent/idempotency.json", "NODE_MANAGER_REVISIONS_DIR": root / "state/agent/revisions",
-        "NODE_MANAGER_RUNTIME_STATE_DIR": root / "state/agent/runtime", "NODE_MANAGER_WIREGUARD_REGISTRY": root / "state/agent/wireguard.json",
-        "NODE_MANAGER_WIREGUARD_LOCK": root / "state/agent/wireguard.lock"}))
+        "NODE_MANAGER_RUNTIME_STATE_DIR": root / "state/agent/runtime"}))
     write(root / "state/portal.env", env_text({
         "SHARED_SECRET": secrets.token_urlsafe(48), "SHARED_AGENT_TOKEN": token, "SHARED_ORIGIN": "https://" + panel_host,
         "SHARED_AGENT_URL": "http://127.0.0.1:8089", "SHARED_DATABASE": root / "state/portal/accounts.json",

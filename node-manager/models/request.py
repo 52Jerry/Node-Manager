@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import re
@@ -11,7 +11,9 @@ _UUID_PATTERN = re.compile(
 )
 
 
-UserProtocol = Literal["vless", "vmess", "socks", "trojan"]
+ProvisioningProtocol = Literal["vless", "vmess", "socks"]
+PROVISIONING_PROTOCOLS = get_args(ProvisioningProtocol)
+UserProtocol = Literal[ProvisioningProtocol, "trojan"]
 
 
 class ProxyConfig(BaseModel):
@@ -66,14 +68,14 @@ class ResidentialProtocolsResponse(BaseModel):
     protocolInfo: dict[str, Any] = Field(default_factory=dict)
 
 
-class CreateUserRequest(BaseModel):
+class CreateUserReceiptPayload(BaseModel):
     requireReadiness: bool = False
     userId: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
     # B1: Control Plane 可指定 UUID，确保多节点共享同一 UUID（主备/负载均衡场景）。
     # 留空时 Node Manager 仍随机生成，保持向后兼容。
     uuid: str = Field(default="", max_length=64)
     protocols: list[UserProtocol] = Field(
-        default_factory=lambda: ["vless", "vmess", "socks"],
+        default_factory=lambda: list(PROVISIONING_PROTOCOLS),
         min_length=1,
     )
     socksUsername: str | None = Field(default=None, min_length=1, max_length=255)
@@ -114,6 +116,13 @@ class CreateUserRequest(BaseModel):
             if normalized <= datetime.now(timezone.utc):
                 raise ValueError("expiresAt must be in the future")
         return value
+
+
+class CreateUserRequest(CreateUserReceiptPayload):
+    protocols: list[ProvisioningProtocol] = Field(
+        default_factory=lambda: list(PROVISIONING_PROTOCOLS),
+        min_length=1,
+    )
 
 
 class MigrateResidentialOwnershipRequest(BaseModel):
@@ -381,6 +390,11 @@ class TrafficResponse(BaseModel):
     available: bool = False
     source: str = "clash-api-sampled"
     collectedAt: datetime | None = None
+    connectionsCollectedAt: datetime | None = None
+    connectionSampleAgeSeconds: float | None = None
+    connectionStaleAfterSeconds: float | None = None
+    connectionStale: bool = True
+    connectionAvailable: bool = False
     onlineConnections: list[OnlineConnection] | None = None
     sourceIpActiveWindowSeconds: float | None = None
     trafficLimitBytes: int | None = None
@@ -645,43 +659,3 @@ class AgentHeartbeatResponse(StatusObservationMetadata):
     systemConnectionsSampleAgeSeconds: float | None = None
     systemConnectionsSampleIntervalSeconds: float = 30.0
     systemConnectionsStale: bool = True
-
-
-class WireguardPeerApplyRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    peerId: str = Field(min_length=1, max_length=128)
-    publicKey: str = Field(min_length=40, max_length=64)
-    address: str = Field(min_length=7, max_length=32)
-    allowedIps: list[str] = Field(min_length=1, max_length=1)
-    nodeUserId: str = Field(min_length=1, max_length=64)
-    expiresAt: datetime
-
-
-class WireguardPeerApplyBatchRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    peers: list[WireguardPeerApplyRequest] = Field(min_length=1, max_length=4000)
-
-
-class WireguardPeerReceipt(BaseModel):
-    success: bool
-    interface: str
-    serverPublicKey: str
-    peerId: str
-    publicKey: str
-    address: str
-    allowedIps: list[str]
-    nodeUserId: str
-    expiresAt: str
-    status: Literal["ACTIVE"]
-
-
-class WireguardPeerApplyBatchResponse(BaseModel):
-    success: bool
-    peers: list[WireguardPeerReceipt] = Field(min_length=1, max_length=4000)
-
-
-class WireguardPeerRevokeRequest(BaseModel):
-    peerId: str = Field(min_length=1, max_length=128)
-    publicKey: str = Field(min_length=40, max_length=64)

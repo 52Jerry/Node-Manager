@@ -33,7 +33,6 @@ logger = logging.getLogger(__name__)
 REQUIRED_PORTS = [
     ("vless", 20168, "tcp"),
     ("vmess", 20169, "tcp"),
-    ("trojan", 20170, "tcp"),
     ("socks", 5001, "tcp"),
     ("manager", 8088, "tcp"),
     ("clash_api", 9090, "tcp"),

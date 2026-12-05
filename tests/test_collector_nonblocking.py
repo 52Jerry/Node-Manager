@@ -31,7 +31,7 @@ def test_collector_returns_before_accepted_write_finishes_and_follows_one_receip
     def collect():
         return traffic.collect_traffic(), queue.wait_timeout.get()
 
-    with patch.object(traffic, "_sample_traffic", return_value=(desired, set())), \
+    with patch.object(traffic, "_sample_traffic", return_value=(desired, set(), True)), \
          patch.object(traffic, "_enforcement_wait", gate), \
          patch.object(traffic, "sync_user_enforcements", synchronize), \
          patch("singbox.runtime_client.enabled", return_value=True), \
@@ -76,10 +76,56 @@ def test_explicit_wait_budget_and_completed_receipt_survive_collector_override()
     assert queue.wait_timeout.get() == 60
 
 
+def test_native_only_sample_does_not_clear_or_reapply_connection_enforcement():
+    with patch.object(traffic, "_sample_traffic", return_value=({}, set(), False)), \
+         patch.object(traffic, "_synchronize_sample_enforcements") as synchronize, \
+         patch.object(traffic.singbox_api, "close_connection") as close:
+        assert traffic.collect_traffic() is True
+    synchronize.assert_not_called()
+    close.assert_not_called()
+
+
 class ConnectionObservationTests(unittest.TestCase):
     setUp = fixtures.ManagerReadSummaryTests.setUp
     tearDown = fixtures.ManagerReadSummaryTests.tearDown
     store = fixtures.ManagerReadSummaryTests.store
+
+    def test_corrupt_split_snapshot_does_not_block_native_accounting_or_quota(self):
+        store = self.store(upload=7, download=13)
+        store["connectionsCollectedAt"] = store["collectedAt"]
+        store["runtimeCounters"] = {"instanceId": "core", "rows": {}, "retiredInstances": []}
+        snapshot = {"instanceId": "core", "users": [
+            {"inbound": "socks", "user": "alice", "upload": 8, "download": 3},
+        ]}
+        connection = {"id": "fresh", "chains": ["node-manager-out:alice"]}
+        with patch.object(traffic, "SPLIT_CONNECTION_STORE", True):
+            traffic._write_store(store)
+            traffic._connection_store_path().write_bytes(b"\xff")
+            assert traffic.get_proxy_connection_count_snapshot()["connections"] is None
+            assert traffic._read_store()["users"]["alice"]["upload"] == 7
+            with patch("singbox.runtime_client.enabled", return_value=True), \
+                 patch("singbox.runtime_client.RuntimeClient.counters", return_value=snapshot), \
+                 patch("runtime_publication.read_aliases", return_value={}), \
+                 patch("runtime_history.owners", return_value={}), \
+                 patch("runtime_history.usage", return_value={}), \
+                 patch("runtime_history.archive_usage"), \
+                 patch.object(traffic, "get_user_monitoring_snapshot", return_value=SimpleNamespace(
+                     policies={"alice": {"trafficLimitBytes": 25}}, auth_map={"alice": "alice"})), \
+                 patch.object(traffic, "_last_connection_sample_monotonic", None), \
+                 patch.object(traffic.singbox_api, "get_connections", return_value={"connections": [connection]}), \
+                 patch.object(traffic.singbox_api, "close_connection", return_value=True) as close, \
+                 patch.object(traffic, "_enforcement_wait", PendingEnforcement()), \
+                 patch.object(traffic, "sync_user_enforcements") as synchronize:
+                assert traffic.collect_traffic() is True
+
+        close.assert_called_once_with("fresh")
+        synchronize.assert_called_once_with({"alice": {"trafficBlocked": True, "blockedSourceIps": []}})
+        written = traffic._read_store()
+        assert written["users"]["alice"]["upload"] == 15
+        assert written["users"]["alice"]["download"] == 16
+        assert written["connections"]["fresh"]["online"] is False
+        assert traffic.get_proxy_connection_count_snapshot()["connections"] == 0
+
     def test_pending_enforcement_does_not_hide_a_fresh_observation(self):
         traffic._write_store(self.store())
         traffic.collection_health[str(self.path)] = {

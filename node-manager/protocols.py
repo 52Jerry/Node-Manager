@@ -1,12 +1,11 @@
-"""多协议代理配置生成模块（对标 IPVelo 六种协议）。
+"""住宅代理链接和存量账号的协议配置生成。
 
-基于同一份住宅 SOCKS 代理数据，生成六种标准化协议链接：
+基于同一份住宅 SOCKS 代理数据，生成五种链接：
   1. SOCKS5（原始）      socks://Base64(user:pass)@ip:port#备注
   2. 比特浏览器          ip:port:user:pass
   3. VLESS（加速）       vless://uuid@域名:端口?参数
   4. SOCKS（加速）       socks://Base64(user:pass)@域名:端口#备注
   5. VMess（加速）       vmess://base64(JSON)
-  6. Trojan（加速）      trojan://password@域名:端口?参数
 
 设计原则：后端只返回一份统一数据，前端/本模块按协议模板本地拼接，
 不额外发起 API 请求。SOCKS URI 的完整 ``username:password`` 使用标准 Base64
@@ -251,14 +250,13 @@ def _url_encode(value: str) -> str:
 
 
 def generate_all(data: ProtocolData) -> dict[str, str]:
-    """一次性生成六种协议链接。"""
+    """生成三种加速链接和两种住宅上游链接。"""
     return {
         "socks5": socks5_original(data),
         "bitbrowser": bitbrowser(data),
         "vless": vless(data),
         "socksAcceleration": socks_acceleration(data),
         "vmess": vmess(data),
-        "trojan": trojan(data),
     }
 
 
@@ -269,6 +267,7 @@ def protocol_info(
     status: int = 0,
     expire_time: str | None = None,
     include_original: bool = True,
+    include_trojan: bool = False,
 ) -> dict[str, Any]:
     """Return the structured fields needed by a client to build links.
 
@@ -317,15 +316,18 @@ def protocol_info(
         "vmessSni": data.vmess_sni,
         "vmessAlpn": data.vmess_alpn,
         "vmessFp": data.vmess_fp,
-        "trojanPort": data.trojan_port,
-        "trojanPassword": data.trojan_password,
-        "trojanSni": data.trojan_sni,
-        "trojanPbk": data.trojan_pbk,
-        "trojanSid": data.trojan_sid,
-        "trojanFp": data.trojan_fp,
-        "trojanType": data.trojan_type,
-        "trojanSecurity": data.trojan_security,
     }
+    if include_trojan:
+        result.update(
+            trojanPort=data.trojan_port,
+            trojanPassword=data.trojan_password,
+            trojanSni=data.trojan_sni,
+            trojanPbk=data.trojan_pbk,
+            trojanSid=data.trojan_sid,
+            trojanFp=data.trojan_fp,
+            trojanType=data.trojan_type,
+            trojanSecurity=data.trojan_security,
+        )
     if include_original:
         result["rawPort"] = data.port
         result["rawProtocol"] = "socks5"

@@ -109,6 +109,14 @@ class SingboxConfig:
 class MonitoringConfig:
     traffic_sample_interval_seconds: float = 2.0
     device_active_window_seconds: float = 60.0
+    # Runtime accounting comes from cumulative native counters. Connection
+    # snapshots are then only needed for online details and policy decisions,
+    # so they can be persisted separately and refreshed less often.
+    connection_sample_interval_seconds: float = 2.0
+    split_connection_store: bool = False
+    # Cross-core hotspot diagnostics are read-only and comparatively
+    # expensive. Keep them out of the two-second billing sample path.
+    hotspot_sample_interval_seconds: float = 300.0
     # Source-IP decisions can alternate while connections are sampled. Apply
     # them in batches so a busy node does not reload sing-box every few seconds.
     source_enforcement_update_interval_seconds: float = 60.0
@@ -200,22 +208,6 @@ class NetworkConfig:
             parsed.append((name, int(port_text), protocol))
         return parsed
 
-
-@dataclass
-class WireguardConfig:
-    """Runtime controls for the optional WireGuard peer manager.
-
-    The manager only changes peers on an already configured interface. It does
-    not create interfaces, alter routing, or enable IP forwarding.
-    """
-
-    enabled: bool = False
-    interface: str = "wg0"
-    command: str = "wg"
-    # Temporary, operator-controlled migration switch. Adoption still requires
-    # the kernel peer to have the exact requested public key and single /32.
-    allow_legacy_peer_adoption: bool = False
-
 @dataclass
 class Config:
     node: NodeConfig = field(default_factory=NodeConfig)
@@ -224,7 +216,6 @@ class Config:
     singbox: SingboxConfig = field(default_factory=SingboxConfig)
     monitoring: MonitoringConfig = field(default_factory=MonitoringConfig)
     network: NetworkConfig = field(default_factory=NetworkConfig)
-    wireguard: WireguardConfig = field(default_factory=WireguardConfig)
 
 
 def load_config() -> Config:
@@ -295,6 +286,21 @@ def load_config() -> Config:
             "monitoring.device_active_window_seconds must be between 1 and 3600"
         )
     result.monitoring.device_active_window_seconds = device_window
+    connection_interval = float(monitoring.get(
+        "connection_sample_interval_seconds",
+        result.monitoring.connection_sample_interval_seconds,
+    ))
+    if connection_interval < 2 or connection_interval > 300:
+        raise ValueError(
+            "monitoring.connection_sample_interval_seconds must be between 2 and 300"
+        )
+    result.monitoring.connection_sample_interval_seconds = connection_interval
+    split_connection_store = monitoring.get(
+        "split_connection_store", result.monitoring.split_connection_store
+    )
+    if not isinstance(split_connection_store, bool):
+        raise ValueError("monitoring.split_connection_store must be a YAML boolean")
+    result.monitoring.split_connection_store = split_connection_store
     source_interval = float(monitoring.get(
         "source_enforcement_update_interval_seconds",
         result.monitoring.source_enforcement_update_interval_seconds,
@@ -304,6 +310,15 @@ def load_config() -> Config:
             "monitoring.source_enforcement_update_interval_seconds must be between 0 and 3600"
         )
     result.monitoring.source_enforcement_update_interval_seconds = source_interval
+    hotspot_interval = float(monitoring.get(
+        "hotspot_sample_interval_seconds",
+        result.monitoring.hotspot_sample_interval_seconds,
+    ))
+    if hotspot_interval < 30 or hotspot_interval > 3600:
+        raise ValueError(
+            "monitoring.hotspot_sample_interval_seconds must be between 30 and 3600"
+        )
+    result.monitoring.hotspot_sample_interval_seconds = hotspot_interval
     relay_cidrs = str(monitoring.get("relay_source_cidrs", ""))
     for cidr in relay_cidrs.split(","):
         if cidr.strip():
@@ -330,22 +345,6 @@ def load_config() -> Config:
     result.network.conntrack_warn_ratio = float(
         network.get("conntrack_warn_ratio", result.network.conntrack_warn_ratio)
     )
-    wireguard = data.get("wireguard", {}) or {}
-    enabled = wireguard.get("enabled", False)
-    if not isinstance(enabled, bool):
-        raise ValueError("wireguard.enabled must be a YAML boolean")
-    result.wireguard.enabled = enabled
-    interface = str(wireguard.get("interface", result.wireguard.interface)).strip()
-    command = str(wireguard.get("command", result.wireguard.command)).strip()
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", interface):
-        raise ValueError("invalid wireguard.interface")
-    result.wireguard.interface = interface
-    if command:
-        result.wireguard.command = command
-    allow_legacy_peer_adoption = wireguard.get("allow_legacy_peer_adoption", False)
-    if not isinstance(allow_legacy_peer_adoption, bool):
-        raise ValueError("wireguard.allow_legacy_peer_adoption must be a YAML boolean")
-    result.wireguard.allow_legacy_peer_adoption = allow_legacy_peer_adoption
     result.monitoring.health_check_interval_seconds = int(
         monitoring.get("health_check_interval_seconds", 1200)
     )

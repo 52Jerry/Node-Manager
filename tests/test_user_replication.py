@@ -211,11 +211,13 @@ class UserReplicationTest(unittest.TestCase):
         self.assertIn(target["outbounds"][0], data["outbounds"])
 
     def test_trojan_only_credential_is_preserved(self):
+        created = manager.create_user("trojan-user", ["vless"])
         data = manager.read_config()
-        data["inbounds"].append({"type": "trojan", "tag": "trojan", "listen_port": 1443, "users": [],
+        data["inbounds"][0]["users"] = []
+        data["inbounds"].append({"type": "trojan", "tag": "trojan", "listen_port": 1443,
+                                 "users": [{"name": "node-manager:trojan-user", "password": created["uuid"]}],
                                  "tls": copy.deepcopy(data["inbounds"][0]["tls"])})
         self._write_config(data)
-        manager.create_user("trojan-user", ["trojan"])
         snapshot = export_users()
         self.registry_path.unlink()
         data["inbounds"][-1]["listen_port"] = 2443
@@ -223,6 +225,37 @@ class UserReplicationTest(unittest.TestCase):
         apply_users(self.request(snapshot))
         self.assertEqual(export_users(), snapshot)
         self.assertEqual(manager.read_config()["inbounds"][-1]["listen_port"], 2443)
+
+    def test_ha_ignores_an_unused_legacy_trojan_listener_on_three_protocol_nodes(self):
+        self.create()
+        data = manager.read_config()
+        data["inbounds"].append({"type": "trojan", "tag": "trojan", "listen_port": 1443})
+        self._write_config(data)
+        snapshot = export_users(shared_config=True)
+        self.reset_target()
+
+        apply_users(self.ha_request(snapshot))
+
+        self.assertFalse(any(inbound.get("type") == "trojan" for inbound in manager.read_config()["inbounds"]))
+        self.assertEqual(export_users()["users"], snapshot["users"])
+
+    def test_ha_cannot_add_a_trojan_listener_for_legacy_auth(self):
+        created = self.create()
+        data = manager.read_config()
+        data["inbounds"].append({
+            "type": "trojan", "tag": "trojan", "listen_port": 1443,
+            "users": [{"name": "node-manager:primary-7", "password": created["uuid"]}],
+        })
+        self._write_config(data)
+        snapshot = export_users(shared_config=True)
+        self.reset_target()
+        before = self.config_path.read_bytes()
+
+        with self.assertRaisesRegex(manager.SingboxConfigError, "cannot provision a new Trojan listener"):
+            apply_users(self.ha_request(snapshot))
+
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertFalse(self.registry_path.exists())
 
     def test_remote_cycle_reset_requires_reconciliation_and_cannot_restore_old_usage(self):
         self.create()

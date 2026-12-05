@@ -70,21 +70,10 @@ class UserCleanupTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "VALID"); self.assertIsNone(result["proof"])
         self.assertIn("expired", json.loads(self.registry.read_text())["users"])
 
-    def test_read_snapshot_does_not_wait_for_wireguard_mutation_lock(self):
-        with patch.object(cleanup, "_wireguard_state", side_effect=AssertionError("must not lock WG for reads")), \
-                patch.object(manager, "_config_lock", side_effect=AssertionError("must not wait for publication")), \
-                patch.object(cleanup, "_read_wireguard_peers", return_value={}):
+    def test_read_snapshot_does_not_wait_for_configuration_publication(self):
+        with patch.object(manager, "_config_lock", side_effect=AssertionError("must not wait for publication")):
             snapshot = self.prepare()
         self.assertEqual(snapshot["snapshot"]["userId"], "expired")
-
-    def test_wireguard_changes_during_snapshot_fail_closed_without_mutation(self):
-        before_config, before_registry = self.config.read_bytes(), self.registry.read_bytes()
-        with patch.object(cleanup, "_read_wireguard_peers", side_effect=[{}, {"unrelated": {"nodeUserId": "other"}}] * 3):
-            with self.assertRaises(cleanup.HTTPException) as raised:
-                self.prepare()
-        self.assertEqual(raised.exception.detail, "WIREGUARD_STATE_CHANGED_RECHECK_REQUIRED")
-        self.assertEqual(self.config.read_bytes(), before_config)
-        self.assertEqual(self.registry.read_bytes(), before_registry)
 
     def test_configuration_replaced_during_snapshot_is_not_accepted(self):
         with patch.object(cleanup, "_snapshot_version", side_effect=[(1,), (2,)] * 3):
@@ -211,40 +200,11 @@ class UserCleanupTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             cleanup.DetachRequest(items=items + [items[0]])
 
-    def test_peer_validation_cache_tracks_atomic_registry_version_and_protects_renewed_peers(self):
-        import base64
-        import wireguard
-        from config import config
-        peer_path = self.registry.with_name("peers.json")
-        expiry = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
-        peer = {"peerId": "peer-expired", "nodeUserId": "expired", "publicKey": base64.b64encode(b"a" * 32).decode(),
-                "address": "10.7.0.2/32", "allowedIps": ["10.7.0.2/32"], "exitFingerprint": "existing-exit",
-                "expiresAt": expiry, "status": "EXPIRED"}
-        body = {"version": 1, "interface": config.wireguard.interface, "peers": {"peer-expired": peer}}
-        peer_path.write_text(json.dumps(body), encoding="utf-8")
-        with patch.object(config.wireguard, "enabled", True), patch.object(wireguard, "REGISTRY_PATH", peer_path), \
-                patch.object(wireguard, "_read", wraps=wireguard._read) as reads:
-            self.prepare(); self.prepare()
-            self.assertEqual(reads.call_count, 1)
-            body["peers"]["peer-expired"]["expiresAt"] = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
-            replacement = peer_path.with_suffix(".new.json")
-            replacement.write_text(json.dumps(body), encoding="utf-8"); replacement.replace(peer_path)
-            with self.assertRaises(cleanup.HTTPException) as raised:
-                self.prepare()
-            self.assertEqual(raised.exception.detail, "WIREGUARD_EXPIRY_REQUIRES_REVIEW")
-            self.assertEqual(reads.call_count, 2)
-
-    def test_disabled_wireguard_is_not_read_reconciled_or_revoked_during_cleanup(self):
-        import wireguard
-        from config import config
-        with patch.object(config.wireguard, "enabled", False), \
-                patch.object(wireguard, "_read", side_effect=AssertionError("WG remains untouched")), \
-                patch.object(wireguard, "_locked", side_effect=AssertionError("WG remains untouched")), \
-                patch.object(wireguard, "_sync_routes", side_effect=AssertionError("WG remains untouched")), \
-                patch.object(wireguard, "_remove", side_effect=AssertionError("WG remains untouched")):
-            snapshot = self.prepare()
-            self.assertEqual(snapshot["snapshot"]["wireguardPeers"], [])
-            result = cleanup.detach([self.command(snapshot, self.invalid(snapshot))])
+    def test_cleanup_snapshot_and_detach_contain_only_ordinary_protocol_state(self):
+        snapshot = self.prepare()
+        self.assertNotIn("wireguardPeers", snapshot["snapshot"])
+        self.assertNotIn("peer", json.dumps(snapshot).lower())
+        result = cleanup.detach([self.command(snapshot, self.invalid(snapshot))])
         self.assertEqual(result["removed"], ["expired"])
         self.assertIn("other", json.loads(self.registry.read_text())["users"])
 

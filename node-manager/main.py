@@ -31,6 +31,7 @@ from models.request import (
     BindMultipleProxiesRequest,
     BindProxyRequest,
     CreateUserRequest,
+    CreateUserReceiptPayload,
     MigrateResidentialOwnershipRequest,
     CreateUserResponse,
     NodeListResponse,
@@ -54,10 +55,6 @@ from models.request import (
     ExpiredUserListResponse,
     UserConnectionResponse,
     UserListResponse,
-    WireguardPeerApplyRequest,
-    WireguardPeerApplyBatchRequest,
-    WireguardPeerApplyBatchResponse,
-    WireguardPeerRevokeRequest,
 )
 from protocols import ProtocolData, generate_all, protocol_info
 from residential import ResidentialConfigError, validate_config
@@ -72,7 +69,7 @@ from monitor.traffic import (
     delete_user_traffic,
     get_traffic_totals,
     get_user_traffic,
-    get_traffic_store_snapshot,
+    get_user_traffic_store_snapshot,
     start_traffic_collector,
     stop_traffic_collector,
     reset_user_traffic,
@@ -82,8 +79,6 @@ from monitor.traffic_reset import reset_traffic
 from user_replication import ReplicationRequest, export_users, apply_users
 from replication_snapshot import inspect_users, ReplicationConflict
 from ha_readiness import ReadinessRequest, readiness
-from wireguard import (WireguardError, apply_peer, apply_peers, revoke_peer, status as wireguard_status,
-                       wireguard_access_snapshot, start_reconciler, stop_reconciler)
 from monitor.health_check import (
     start_health_checker,
     stop_health_checker,
@@ -145,14 +140,11 @@ app = FastAPI(
 from runtime_request_limits import RuntimeRequestLimits
 app.add_middleware(RuntimeRequestLimits)
 
-from wireguard_migration_recovery import router as wireguard_migration_recovery_router
-app.include_router(wireguard_migration_recovery_router)
+from residential_owner_adoption import router as residential_owner_adoption_router
+app.include_router(residential_owner_adoption_router)
 
-from wireguard_owner_adoption import router as wireguard_owner_adoption_router
-app.include_router(wireguard_owner_adoption_router)
-
-from wireguard_renewal_reopen import router as wireguard_renewal_reopen_router
-app.include_router(wireguard_renewal_reopen_router)
+from residential_renewal_reopen import router as residential_renewal_reopen_router
+app.include_router(residential_renewal_reopen_router)
 
 from user_cleanup import router as user_cleanup_router, reject_unguarded_expired_deletion
 app.include_router(user_cleanup_router)
@@ -212,14 +204,9 @@ async def idempotency_error_handler(_request: Request, exc: IdempotencyConflict)
 async def validation_error_handler(request: Request, exc: RequestValidationError):
     if request.url.path == "/api/user/migrate-residential-ownership":
         return JSONResponse(status_code=422, content={"detail": "invalid residential ownership migration request"})
-    if request.url.path.startswith(("/api/users/replication", "/api/wireguard")):
-        # These payloads contain credentials or peer keys; never echo them.
-        detail = (
-            "invalid WireGuard request"
-            if request.url.path.startswith("/api/wireguard")
-            else "invalid replication payload"
-        )
-        return JSONResponse(status_code=422, content={"detail": detail})
+    if request.url.path.startswith("/api/users/replication"):
+        # These payloads contain credentials; never echo them.
+        return JSONResponse(status_code=422, content={"detail": "invalid replication payload"})
     return await request_validation_exception_handler(request, exc)
 
 
@@ -255,7 +242,6 @@ def startup_tasks():
     start_hotspots()
     start_health_checker()
     start_expiration_scheduler()
-    start_reconciler()
 
 
 @app.on_event("shutdown")
@@ -263,7 +249,6 @@ def shutdown_tasks():
     from monitor.hotspots import stop as stop_hotspots
     stop_hotspots()
     stop_status_sampler()
-    stop_reconciler()
     stop_expiration_scheduler()
     stop_health_checker()
     stop_traffic_collector()
@@ -305,7 +290,7 @@ def network_check_endpoint(_token: str = Depends(verify_token)):
     """B6: 节点网络前置检查。
 
     检查项：
-      - 端口监听（VLESS/VMess/Trojan/SOCKS/Manager/Clash API）
+      - 端口监听（按 sing-box 配置检查）
       - 防火墙放行（ufw/iptables）
       - IP 转发（DNAT 依赖 net.ipv4.ip_forward=1）
       - MTU（避免大包分片导致代理卡顿，建议 ≥1280）
@@ -323,132 +308,6 @@ def traffic_hotspots_endpoint(response: Response, _token: str = Depends(verify_t
     from monitor.hotspots import hotspots
     response.headers["Cache-Control"] = "no-store"
     return hotspots.read()
-
-
-@app.post("/api/wireguard/peer/apply", tags=["wireguard"])
-def wireguard_peer_apply(
-    request: WireguardPeerApplyRequest,
-    response: Response,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", min_length=1, max_length=128),
-    _token: str = Depends(verify_token),
-):
-    try:
-        # Peer operations reconcile live state; an old cache receipt cannot
-        # prove that a kernel peer survived a restart or has been removed.
-        result = apply_peer(request.peerId, request.publicKey, request.address,
-                            request.allowedIps, request.nodeUserId, request.expiresAt)
-    except (WireguardError, OSError) as exc:
-        if isinstance(exc, OSError):
-            raise HTTPException(status_code=503, detail="WireGuard state persistence failed") from None
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Idempotency-Replayed"] = "false"
-    return result
-
-
-@app.post(
-    "/api/wireguard/peers/apply",
-    response_model=WireguardPeerApplyBatchResponse,
-    tags=["wireguard"],
-)
-def wireguard_peers_apply(
-    request: WireguardPeerApplyBatchRequest,
-    response: Response,
-    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=1, max_length=128),
-    _token: str = Depends(verify_token),
-):
-    payload = request.model_dump(mode="json")
-    try:
-        result, replayed = execute_reconciling_idempotent(
-            idempotency_key,
-            "wireguard-apply-batch",
-            payload,
-            lambda: apply_peers(payload["peers"]),
-        )
-    except IdempotencyConflict:
-        raise
-    except WireguardError as exc:
-        detail = str(exc)
-        unavailable = {
-            "wireguard peer management is disabled",
-            "WireGuard registry invalid or unreadable",
-            "WireGuard command failed",
-            "WireGuard command unavailable",
-            "invalid WireGuard status",
-            "node user or residential binding unavailable",
-            "dedicated WireGuard residential gateway is not ready",
-            "WireGuard residential routes could not be applied",
-            "WireGuard batch application failed; peers disabled",
-            "WireGuard batch cleanup could not be verified",
-            "WireGuard batch cleanup left peers present",
-        }
-        status_code = 503 if detail in unavailable else 409
-        raise HTTPException(status_code=status_code, detail=detail) from None
-    except OSError:
-        raise HTTPException(
-            status_code=503,
-            detail="WireGuard batch or idempotency state could not be persisted; retry with the same key",
-        ) from None
-    except Exception:
-        raise HTTPException(
-            status_code=503,
-            detail="WireGuard batch apply failed; inspect peer status and retry with the same key",
-        ) from None
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Idempotency-Replayed"] = str(replayed).lower()
-    return result
-
-
-@app.post("/api/wireguard/peer/revoke", tags=["wireguard"])
-def wireguard_peer_revoke(
-    request: WireguardPeerRevokeRequest,
-    response: Response,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", min_length=1, max_length=128),
-    _token: str = Depends(verify_token),
-):
-    try:
-        result = revoke_peer(request.peerId, request.publicKey)
-    except (WireguardError, OSError) as exc:
-        if isinstance(exc, OSError):
-            raise HTTPException(status_code=503, detail="WireGuard state persistence failed") from None
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Idempotency-Replayed"] = "false"
-    return result
-
-
-@app.get("/api/wireguard/status", tags=["wireguard"])
-def wireguard_peer_status(response: Response, _token: str = Depends(verify_token)):
-    response.headers["Cache-Control"] = "no-store"
-    try:
-        return wireguard_status()
-    except WireguardError as exc:
-        raise HTTPException(status_code=503 if exc.code == "DELIVERY_SNAPSHOT_CHANGED" else 409, detail=str(exc)) from exc
-
-
-@app.get("/api/wireguard/peer-status", tags=["wireguard"])
-def wireguard_delivery_status_endpoint(
-    response: Response,
-    peerId: str = Query(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$"),
-    nodeUserId: str = Query(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$"),
-    includeRuntime: bool = Query(default=True),
-    _token: str = Depends(verify_token),
-):
-    from wireguard import peer_delivery_status
-    response.headers["Cache-Control"] = "no-store"
-    try:
-        return peer_delivery_status(peerId, nodeUserId, includeRuntime)
-    except WireguardError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-
-@app.get("/api/wireguard/access-snapshot", tags=["wireguard"])
-def wireguard_access_snapshot_endpoint(response: Response, _token: str = Depends(verify_token)):
-    response.headers["Cache-Control"] = "no-store"
-    try:
-        return wireguard_access_snapshot()
-    except WireguardError as exc:
-        raise HTTPException(status_code=503 if exc.code == "DELIVERY_SNAPSHOT_CHANGED" else 409, detail=str(exc)) from exc
 
 
 @app.post("/api/user/create", response_model=CreateUserResponse, tags=["users"])
@@ -502,7 +361,7 @@ def operation_receipt(request: OperationReceiptRequest, response: Response, _tok
     response.headers["Cache-Control"] = "no-store, private"
     try:
         if request.operation == "create-user":
-            payload = CreateUserRequest.model_validate(request.payload).model_dump(mode="json")
+            payload = CreateUserReceiptPayload.model_validate(request.payload).model_dump(mode="json")
             payload.pop("requireReadiness", None)
         elif request.operation == "bind-proxy":
             payload = BindProxyRequest.model_validate(request.payload).model_dump(mode="json")
@@ -526,11 +385,7 @@ def generate_residential_protocols(
     response: Response,
     _token: str = Depends(verify_token),
 ):
-    """住宅 SOCKS 代理配置模块：校验输入并生成五种协议模板。
-
-    该接口本身接收完整的住宅 SOCKS 参数，因此返回五种标准化协议。
-    节点用户创建/连接接口则按是否绑定住宅出口动态返回三种或五种协议。
-    """
+    """生成 VLESS、VMess 和 SOCKS 加速链接及住宅上游链接。"""
     try:
         cfg = validate_config(
             request.ip,
@@ -619,14 +474,44 @@ def get_users(
     items = list_users()
     # Traffic is sampled by the background collector. Do not block every user
     # list request on a live sing-box /connections call.
-    traffic_available = None
     policies = get_user_policies()
-    traffic_store = get_traffic_store_snapshot()
+    if keyword:
+        # Active source IPs participate in keyword matching, so this path may
+        # inspect all users before it knows which page will be returned.
+        _apply_user_traffic(items, policies)
+        normalized = keyword.casefold()
+        items = [
+            item
+            for item in items
+            if normalized in _user_search_text(item)
+        ]
+        items = _sort_users(items, sort)
+        total = len(items)
+        start = (page - 1) * pageSize
+        page_items = items[start:start + pageSize]
+    else:
+        # Pagination is independent of traffic values. Copy only the page's
+        # user counters from the versioned read cache instead of decoding and
+        # retaining every connection on every list request.
+        items = _sort_users(items, sort)
+        total = len(items)
+        start = (page - 1) * pageSize
+        page_items = items[start:start + pageSize]
+        _apply_user_traffic(page_items, policies)
+    return {"items": page_items, "page": page, "pageSize": pageSize, "total": total}
+
+
+def _apply_user_traffic(items: list[dict], policies: dict[str, dict]) -> None:
+    if not items:
+        return
+    traffic_store = get_user_traffic_store_snapshot(
+        [item["userId"] for item in items]
+    )
     for item in items:
         traffic = get_user_traffic(
             item["userId"],
             refresh=False,
-            available=traffic_available,
+            available=None,
             policy=policies.get(item["userId"], {}),
             store=traffic_store,
             include_online=False,
@@ -642,18 +527,6 @@ def get_users(
         )
         if item.get("accessEnabled") is False:
             item["status"] = "suspended"
-    if keyword:
-        normalized = keyword.casefold()
-        items = [
-            item
-            for item in items
-            if normalized in _user_search_text(item)
-        ]
-    items = _sort_users(items, sort)
-    total = len(items)
-    start = (page - 1) * pageSize
-    page_items = items[start:start + pageSize]
-    return {"items": page_items, "page": page, "pageSize": pageSize, "total": total}
 
 
 def _user_search_text(item: dict) -> str:
@@ -1194,7 +1067,6 @@ def get_agent_info(_token: str = Depends(verify_token)):
             "user.expiration.archive",
             "node.heartbeat",
             "request.idempotency",
-            "wireguard.peer.batch-apply",
             "revision.desired",
             "revision.apply",
             "revision.rollback",

@@ -23,18 +23,17 @@ singbox:
   config: ./singbox/config.json
   api_port: 9090
   api_secret: ""
-  trojan_tag: "trojan"
-
-# WireGuard peer 管理默认关闭。开启前必须由运维预先创建并配置 wg0、路由、
-# 防火墙和香港出口处理层；Node Manager 只执行 wg set peer/remove/show。
-wireguard:
-  enabled: false
-  interface: wg0
-  command: wg
 
 monitoring:
   # 大批量节点可调高到 5-10 秒以降低采样开销。
   traffic_sample_interval_seconds: 2
+  # runtime 模式使用原生累计计数计费；连接快照只用于在线明细和策略判断。
+  # 开启后连接表单独写入，避免每 2 秒重写全部连接。
+  split_connection_store: true
+  connection_sample_interval_seconds: 5
+  # 只读热点诊断的扫描周期。该任务会读取所有核心的连接快照，
+  # 默认 5 分钟，避免与 2 秒计费采样叠加；排障时可临时调低。
+  hotspot_sample_interval_seconds: 300
   # 来源 IP 在最近 60 秒有代理活动时计为活跃来源，不代表真实设备数。
   device_active_window_seconds: 60
   # 已知中转源地址/CIDR（逗号分隔），仅用于诊断，不信任客户端自报 IP。

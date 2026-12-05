@@ -13,7 +13,6 @@ import socket
 import ssl
 import threading
 import time
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -28,8 +27,6 @@ _proof_key = secrets.token_bytes(32)  # Restart invalidates outstanding removal 
 _targets = (("www.cloudflare.com", "/cdn-cgi/trace"), ("www.gstatic.com", "/generate_204"))
 _snapshot_read_lock = threading.Lock()
 _snapshot_read_cache = None
-_peer_read_lock = threading.Lock()
-_peer_read_cache = None
 
 
 @router.get("/inventory")
@@ -75,7 +72,7 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _configuration(data, registry, user_id, peers=None):
+def _configuration(data, registry, user_id):
     _id(user_id)
     if not manager._user_exists(data, registry, user_id):
         raise HTTPException(409, "USER_ABSENT")
@@ -111,66 +108,16 @@ def _configuration(data, registry, user_id, peers=None):
     for other in data.get("outbounds", []):
         if other.get("tag") != outbound_tag and (outbound_tag == other.get("detour") or outbound_tag in (other.get("outbounds") or [])):
             raise HTTPException(409, "SHARED_OUTBOUND_REQUIRES_REVIEW")
-    owned_peers = []
-    for peer in (peers or {}).values():
-        if peer.get("nodeUserId") != user_id:
-            continue
-        peer_expiry = manager._as_utc(peer.get("expiresAt"))
-        if peer.get("status") != "REVOKED" and (peer_expiry is None or datetime.now(timezone.utc) < peer_expiry + timedelta(hours=24)):
-            raise HTTPException(409, "WIREGUARD_EXPIRY_REQUIRES_REVIEW")
-        owned_peers.append({key: peer[key] for key in ("peerId", "publicKey", "address", "nodeUserId", "expiresAt")})
     return {"version": 1, "userId": user_id, "metadata": metadata,
-            "inbounds": auth, "outbounds": outbounds, "rules": rules,
-            "wireguardPeers": sorted(owned_peers, key=lambda peer: peer["peerId"])}
-
-
-@contextmanager
-def _wireguard_state():
-    from config import config
-    if not config.wireguard.enabled:
-        yield None, {"peers": {}}
-        return
-    import wireguard
-    # All mutations follow the existing WG -> sing-box lock order.
-    with wireguard._locked():
-        yield wireguard, wireguard._read()
+            "inbounds": auth, "outbounds": outbounds, "rules": rules}
 
 
 def _fingerprint(snapshot):
     return hashlib.sha256(_canonical(snapshot).encode()).hexdigest()
 
 
-def _read_wireguard_peers():
-    global _peer_read_cache
-    from config import config
-    if not config.wireguard.enabled:
-        return {}
-    import wireguard
-    # The registry is replaced atomically. Reads need not join the long-running
-    # WG reconciliation lock; detach still takes that lock and checks the proof.
-    try:
-        stat = wireguard.REGISTRY_PATH.stat()
-        version = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
-    except FileNotFoundError:
-        version = None
-    key = (str(wireguard.REGISTRY_PATH), config.wireguard.interface, version)
-    with _peer_read_lock:
-        if _peer_read_cache is not None and _peer_read_cache[0] == key:
-            return _peer_read_cache[1]
-        # Full peer validation is CPU-bound. Reuse it only for this exact atomic
-        # file version; the snapshot still verifies versions after reading and
-        # detach independently reads fresh peers under the native WG lock.
-        peers = wireguard._read()["peers"]
-        _peer_read_cache = (key, peers)
-        return peers
-
-
 def _snapshot_version():
-    from config import config
     paths = [manager.CONFIG_PATH, manager.REGISTRY_PATH]
-    if config.wireguard.enabled:
-        import wireguard
-        paths.append(wireguard.REGISTRY_PATH)
     versions = []
     for path in paths:
         try:
@@ -198,17 +145,13 @@ def _read_snapshot_configuration(version):
 def snapshot(user_id):
     reason = "CONFIGURATION_CHANGED_RECHECK_REQUIRED"
     for _ in range(3):
-        # All three files are atomically replaced. Optimistic readers must not
+        # Both files are atomically replaced. Optimistic readers must not
         # queue behind network publication while holding up the management API.
         # A snapshot is not a removal decision: probe and detach revalidate its
-        # full fingerprint, and detach retains the native WG/config locks.
+        # full fingerprint, and detach retains the native configuration lock.
         before = _snapshot_version()
         data, registry = _read_snapshot_configuration(before)
-        peers = _read_wireguard_peers()
-        configuration = _configuration(data, registry, user_id, peers)
-        if peers != _read_wireguard_peers():
-            reason = "WIREGUARD_STATE_CHANGED_RECHECK_REQUIRED"
-            continue
+        configuration = _configuration(data, registry, user_id)
         if before != _snapshot_version():
             reason = "CONFIGURATION_CHANGED_RECHECK_REQUIRED"
             continue
@@ -340,12 +283,11 @@ def detach(items):
     for item in items:
         _verify_proof(item)
 
-    peer_state = {}
     def apply(data, registry):
         # Validate the entire batch before changing even the in-memory candidate.
         snapshots = {}
         for item in items:
-            current = _configuration(data, registry, item.userId, peer_state)
+            current = _configuration(data, registry, item.userId)
             if _fingerprint(current) != item.fingerprint:
                 raise HTTPException(409, "USER_CHANGED_BEFORE_REMOVAL")
             snapshots[item.userId] = current
@@ -372,20 +314,8 @@ def detach(items):
             registry.setdefault("users", {}).pop(item.userId, None)
         return {"success": True, "removed": [item.userId for item in items], "databaseHistoryPreserved": True}
 
-    with _wireguard_state() as (wireguard, state):
-        peer_state = state["peers"]
-        result = manager.mutate_config(apply)  # Exactly one configuration apply per batch; traffic history is retained.
-        if wireguard:
-            owned_users = {item.userId for item in items}
-            peers = [peer for peer in state["peers"].values() if peer["nodeUserId"] in owned_users]
-            for peer in peers:
-                wireguard._set_state(peer, "REVOKED", "EXPIRED_INVALID_SOCKS_ARCHIVED")
-            if peers:
-                wireguard._write(state)  # Retain identity tombstones; remove only their kernel/gateway routes.
-                for peer in peers:
-                    wireguard._remove(peer)
-                wireguard._sync_routes(state["peers"])
-    return result
+    # Exactly one configuration apply per batch; traffic history is retained.
+    return manager.mutate_config(apply)
 
 
 def reject_unguarded_expired_deletion(user_id):

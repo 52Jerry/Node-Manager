@@ -71,6 +71,15 @@ def export_template(data):
 
 def apply_template(data, registry, template, group_key, desired, retired):
     validate_template(template)
+    if "trojan" in template and not any(
+        inbound.get("tag") == config.singbox.trojan_tag and inbound.get("type") == "trojan"
+        for inbound in data.get("inbounds", [])
+    ):
+        if any(auth.protocol == "trojan" for user in desired.values() for auth in user.auth):
+            raise manager.SingboxConfigError("cannot provision a new Trojan listener")
+        template = {protocol: options for protocol, options in template.items() if protocol != "trojan"}
+        if not template:
+            raise manager.SingboxConfigError("shared template has no supported provisioning protocols")
     if any(auth.protocol not in template for user in desired.values() for auth in user.auth):
         raise manager.SingboxConfigError("shared template missing a required user protocol")
     owner = registry.get("sharedProtocolOwner")

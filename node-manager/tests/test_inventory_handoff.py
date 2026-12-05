@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from inventory_handoff import (
     CustomerReservation, HandoffRequest, InventorySnapshot, OwnerPolicy,
-    WireguardOnlyCandidate, preview_handoff, preview_wireguard_only,
+    preview_handoff,
 )
 
 
@@ -35,13 +35,6 @@ class InventoryPreviewTests(unittest.TestCase):
         )
         self.request = HandoffRequest("transfer:1", self.inventory.asset_key, self.policy.owner_ref,
                                       17, 4, self.policy.residential_identity_sha256, self.target)
-        self.wg = WireguardOnlyCandidate(
-            asset_key=self.inventory.asset_key, is_new_inventory=True, source_verified=True,
-            source_evidence_ref="new-purchase-evidence:41", residential_identity_sha256="a" * 64,
-            business_plan_ref="explicit-unlimited-plan:1", business_explicit_unlimited=True,
-            quota_limit_bytes=0, source_ip_limit=0, business_refunded=False, business_paused=False,
-            expires_at=self.expiry,
-        )
 
     def preview(self, snapshot=None, request=None):
         return preview_handoff(snapshot or self.inventory, request or self.request, self.now)
@@ -118,46 +111,6 @@ class InventoryPreviewTests(unittest.TestCase):
             preview_handoff(self.inventory, self.request, self.now.replace(tzinfo=None))
         with self.assertRaises(ValueError):
             self.preview(snapshot=replace(self.inventory, source_expires_at=self.expiry.replace(tzinfo=None)))
-
-    def test_wg_only_supports_explicit_unlimited_new_inventory_as_preview(self):
-        result = preview_wireguard_only(self.wg, self.now)
-        self.assertTrue(result.eligible)
-        self.assertFalse(result.execution_enabled)
-        self.assertIn("ORDINARY_PROTOCOL_CONTINUITY_REQUIRES_SEPARATE_ACCEPTANCE", result.notes)
-        self.assertIn("APPLY_VERSIONED_WG_ONLY_RUNTIME_WITHOUT_ORDINARY_PROTOCOL_CREATE_USER", result.steps)
-
-    def test_wg_only_rejects_existing_stock_limits_and_unknown_business_semantics(self):
-        for candidate in (replace(self.wg, is_new_inventory=False),
-                          replace(self.wg, quota_limit_bytes=1024),
-                          replace(self.wg, source_ip_limit=1),
-                          replace(self.wg, business_explicit_unlimited=None),
-                          replace(self.wg, business_plan_ref=None),
-                          replace(self.wg, business_paused=True),
-                          replace(self.wg, source_verified=None),
-                          replace(self.wg, expires_at=self.now)):
-            result = preview_wireguard_only(candidate, self.now)
-            self.assertFalse(result.eligible, candidate)
-            self.assertEqual((), result.steps)
-
-    def test_wg_reused_owner_policy_is_retained_and_limits_or_blocks_are_never_reset(self):
-        for policy in (self.policy, replace(self.policy, blocked=True),
-                       replace(self.policy, quota_limit_bytes=0, source_ip_limit=0, blocked=True)):
-            result = preview_wireguard_only(replace(self.wg, existing_owner_policy=policy), self.now)
-            self.assertFalse(result.eligible)
-            self.assertEqual(policy, result.preserved_policy)
-        unlimited = replace(self.policy, quota_limit_bytes=0, source_ip_limit=0, quota_used_bytes=9000)
-        result = preview_wireguard_only(replace(self.wg, existing_owner_policy=unlimited), self.now)
-        self.assertTrue(result.eligible)
-        self.assertEqual(9000, result.preserved_policy.quota_used_bytes)
-        self.assertFalse(result.preserved_policy.blocked)
-
-    def test_wg_only_cannot_reuse_owner_with_different_full_residential_identity(self):
-        policy = replace(self.policy, quota_limit_bytes=0, source_ip_limit=0,
-                         residential_identity_sha256="b" * 64)
-        result = preview_wireguard_only(replace(self.wg, existing_owner_policy=policy), self.now)
-        self.assertFalse(result.eligible)
-        self.assertIn("EXISTING_OWNER_IDENTITY_MISMATCH", result.reasons)
-
 
 if __name__ == "__main__":
     unittest.main()
