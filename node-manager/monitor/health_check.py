@@ -1,6 +1,6 @@
 """Background health checker for upstream SOCKS outbounds.
 
-Periodically TCP-probes every SOCKS outbound's upstream server.
+Periodically TCP-probes the upstream endpoints used by SOCKS outbounds.
 Dead outbounds are logged as warnings for manual review — no auto-deletion.
 """
 from __future__ import annotations
@@ -23,9 +23,9 @@ logger = logging.getLogger(__name__)
 stop_event = threading.Event()
 collector_thread: threading.Thread | None = None
 
-# Track consecutive failures per outbound tag
-_failure_counts: dict[str, int] = {}
+_failure_counts: dict[tuple[str, str, int], int] = {}
 _lock = threading.Lock()
+_lifecycle_lock = threading.Lock()
 
 # Keep one unresolved record per tag, bounded even during a prolonged outage.
 # The most recently confirmed failures remain available for manual review.
@@ -42,17 +42,26 @@ def _extract_outbounds() -> list[dict[str, Any]] | None:
         # A read failure does not prove that configured outbounds were deleted.
         return None
 
+    if not isinstance(data, dict) or not isinstance(data.get("outbounds", []), list):
+        logger.warning("invalid sing-box outbound configuration")
+        return None
+
     result = []
     for ob in data.get("outbounds", []):
+        if not isinstance(ob, dict):
+            logger.warning("invalid sing-box outbound configuration")
+            return None
         if ob.get("type") != "socks":
             continue
         tag = ob.get("tag", "")
-        if not tag.startswith(USER_OUTBOUND_PREFIX):
+        if not isinstance(tag, str) or not tag.startswith(USER_OUTBOUND_PREFIX):
             continue
         server = ob.get("server", "")
         port = ob.get("server_port", 0)
-        if server and port:
-            result.append({"tag": tag, "server": server, "port": int(port)})
+        if not isinstance(server, str) or not server or type(port) is not int or not 1 <= port <= 65535:
+            logger.warning("invalid managed SOCKS endpoint")
+            return None
+        result.append({"tag": tag, "server": server, "port": port})
     return result
 
 
@@ -61,7 +70,7 @@ def _check_tcp(host: str, port: int, timeout: float = 5.0) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
-    except (OSError, socket.gaierror, socket.timeout):
+    except OSError:
         return False
 
 
@@ -72,28 +81,31 @@ def _user_id_from_tag(tag: str) -> str:
     return tag
 
 
-def _prune_removed_outbounds(active_tags: set[str]) -> None:
-    """Drop state for removed outbounds after a successful configuration read."""
+def _prune_removed_outbounds(active: dict[str, tuple[str, int]]) -> None:
+    """Drop evidence for removed or rebound outbounds."""
     with _lock:
-        for tag in list(_failure_counts):
-            if tag not in active_tags:
-                _failure_counts.pop(tag, None)
-        for tag in list(_dead_outbounds):
-            if tag not in active_tags:
+        for key in list(_failure_counts):
+            tag, server, port = key
+            if active.get(tag) != (server, port):
+                _failure_counts.pop(key, None)
+        for tag, entry in list(_dead_outbounds.items()):
+            if active.get(tag) != (entry["server"], entry["port"]):
                 _dead_outbounds.pop(tag, None)
 
 
 def _record_probe_result(ob: dict[str, Any], ok: bool, fail_threshold: int) -> dict[str, Any] | None:
     """Update bounded review state; callers perform network I/O outside the lock."""
     tag = ob["tag"]
+    endpoint = (ob["server"], ob["port"])
+    key = (tag, *endpoint)
     with _lock:
         if ok:
-            _failure_counts.pop(tag, None)
+            _failure_counts.pop(key, None)
             _dead_outbounds.pop(tag, None)
             return None
 
-        failures = _failure_counts.get(tag, 0) + 1
-        _failure_counts[tag] = failures
+        failures = _failure_counts.get(key, 0) + 1
+        _failure_counts[key] = failures
         if failures < fail_threshold:
             return None
 
@@ -111,7 +123,7 @@ def _record_probe_result(ob: dict[str, Any], ok: bool, fail_threshold: int) -> d
             _dead_outbounds.popitem(last=False)
         # Preserve the original consecutive-failure threshold cycle, while
         # retaining only one unresolved record instead of appending duplicates.
-        _failure_counts.pop(tag, None)
+        _failure_counts.pop(key, None)
         return dict(dead_info) if newly_dead else None
 
 
@@ -133,7 +145,7 @@ def _health_check_loop(interval: int, fail_threshold: int, tcp_timeout: float, b
                     break
                 continue
 
-            _prune_removed_outbounds({ob["tag"] for ob in outbounds})
+            _prune_removed_outbounds({ob["tag"]: (ob["server"], ob["port"]) for ob in outbounds})
             if not outbounds:
                 logger.debug("no socks outbounds to check")
                 if stop_event.wait(interval):
@@ -146,28 +158,36 @@ def _health_check_loop(interval: int, fail_threshold: int, tcp_timeout: float, b
             checked = 0
             alive = 0
             failed = 0
+            by_endpoint: dict[tuple[str, int], list[dict[str, Any]]] = {}
+            for ob in outbounds:
+                by_endpoint.setdefault((ob["server"], ob["port"]), []).append(ob)
+            endpoints = list(by_endpoint)
 
-            for start in range(0, len(outbounds), batch_size):
+            for start in range(0, len(endpoints), batch_size):
                 if stop_event.is_set():
                     break
 
-                batch = outbounds[start:start + batch_size]
+                batch = endpoints[start:start + batch_size]
                 future_map = {
-                    pool.submit(_check_tcp, ob["server"], ob["port"], tcp_timeout): ob
-                    for ob in batch
+                    pool.submit(_check_tcp, server, port, tcp_timeout): (server, port)
+                    for server, port in batch
                 }
                 for future in concurrent.futures.as_completed(future_map):
-                    ob = future_map[future]
-                    ok = future.result()
+                    try:
+                        ok = future.result()
+                    except Exception as error:
+                        logger.warning("upstream TCP probe could not complete: %s", type(error).__name__)
+                        continue
+                    members = by_endpoint[future_map[future]]
                     if ok:
-                        alive += 1
+                        alive += len(members)
                     else:
-                        failed += 1
-                    dead_info = _record_probe_result(ob, ok, fail_threshold)
-                    if dead_info is not None:
-                        newly_dead.append(dead_info)
-
-                    checked += 1
+                        failed += len(members)
+                    for ob in members:
+                        dead_info = _record_probe_result(ob, ok, fail_threshold)
+                        if dead_info is not None:
+                            newly_dead.append(dead_info)
+                    checked += len(members)
 
             with _lock:
                 total_dead = len(_dead_outbounds)
@@ -217,17 +237,23 @@ def start_health_checker() -> None:
     tcp_timeout = config.monitoring.health_check_tcp_timeout_seconds
     batch_size = config.monitoring.health_check_batch_size
 
-    collector_thread = threading.Thread(
-        target=_health_check_loop,
-        args=(interval, fail_threshold, tcp_timeout, batch_size),
-        daemon=True,
-        name="health-checker",
-    )
-    collector_thread.start()
+    with _lifecycle_lock:
+        if collector_thread is not None and collector_thread.is_alive():
+            return
+        stop_event.clear()
+        collector_thread = threading.Thread(
+            target=_health_check_loop,
+            args=(interval, fail_threshold, tcp_timeout, batch_size),
+            daemon=True,
+            name="health-checker",
+        )
+        collector_thread.start()
 
 
 def stop_health_checker() -> None:
     """Signal stop; in-flight probes/DNS may outlive the bounded join below."""
-    stop_event.set()
-    if collector_thread is not None:
-        collector_thread.join(timeout=10)
+    with _lifecycle_lock:
+        stop_event.set()
+        thread = collector_thread
+    if thread is not None:
+        thread.join(timeout=10)

@@ -70,6 +70,21 @@ def usage(user_ids):
     if not user_ids:return {}
     with database() as db:return {key:json.loads(value) for key,value in _lookup(db,'usage','user_id',user_ids,'data').items()}
 
+
+def read_usage(user_id: str) -> dict | None:
+    path = history_path().resolve()
+    if not path.is_file():
+        return None
+    db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=15)
+    try:
+        table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").fetchone()
+        if table is None:
+            return None
+        row = db.execute('SELECT data FROM usage WHERE user_id=?', (user_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+    finally:
+        db.close()
+
 def archived_totals(exclude):
     with database() as db:
         total=list(map(int,db.execute('SELECT upload,download FROM usage_totals WHERE id=1').fetchone()))

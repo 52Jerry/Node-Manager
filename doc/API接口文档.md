@@ -401,12 +401,23 @@ curl -X DELETE http://<NODE_MANAGER_HOST>:8088/api/user/delete/user-10001 \
 }
 ```
 
-Node Manager 每 2 秒读取 sing-box Clash API 活跃连接，按用户唯一出站标签累计上传和下载，并持久化到 `/var/lib/node-manager/traffic.json`。
+此接口只读取最近保留的计费和连接快照，不调用 sing-box 重新采集，也不写入流量账本。后台采集按节点配置更新 `/var/lib/node-manager/traffic.json`。原生计费模式可以单独更新连接快照。
 
-- `available=true` 表示本次可以读取 Clash API。
-- `collectedAt` 是最后一次成功采样时间。
+- `available=true` 表示最近的计费快照仍可用，尚无快照或快照过期时返回 `false`。
+- `collectedAt` 是计费快照时间。在线明细的新鲜度由 `connectionsCollectedAt` 和 `connectionAvailable` 表示。
 - 进程或 sing-box 重启后历史累计值仍保留。
 - 该数据适合节点运营统计和用量展示；由于活跃连接采样存在进程异常退出时漏掉最后采样窗口的可能，严格按字节计费时应另接可审计计量链路。
+
+#### `POST /api/node/traffic/refresh`
+
+显式尝试刷新一次全节点快照，无请求体，使用节点 Bearer Token。完成后通过原查询接口读取结果。所有用户共享同一采集锁和冷却时间，连接采样仍遵循自身周期。
+
+| `status` | 含义 |
+| --- | --- |
+| `collected` | 本次完成采集，可读取最新快照 |
+| `unavailable` | 本次采集未确认可用，仍可查询已有快照及其可用状态 |
+| `coalesced` | 正在采集或修改账本，此请求未排队，稍后读取快照 |
+| `rate_limited` | 距节点上一次采集尝试结束未满一个计费采样周期，此请求复用已有快照 |
 
 ### 2.9 重载 sing-box
 

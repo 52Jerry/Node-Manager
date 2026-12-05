@@ -58,14 +58,13 @@ NM_API_TOKEN="${NODE_MANAGER_API_TOKEN:-}"
 NM_CONFIG_DIR="${NODE_MANAGER_CONFIG_DIR:-/etc/node-manager}"
 NM_DATA_DIR="${NODE_MANAGER_DATA_DIR:-/var/lib/node-manager}"
 NM_REVISIONS_DIR="${NODE_MANAGER_REVISIONS_DIR:-/var/lib/node-manager/revisions}"
-NM_SINGBOX_CONFIG="${NODE_MANAGER_SINGBOX_CONFIG:-/etc/sing-box/config.json}"
 NM_BACKUP_DIR="${NODE_MANAGER_BACKUP_DIR:-/var/backups/node-manager}"
 
 api_call() {
   # 调用本地 Node Manager API：$1=方法 $2=路径 [$3=JSON body]
-  # 只返回 HTTP 状态码到 stdout；响应体写到 /tmp/nm-api.out 供调用方读取。
+  # 只返回 HTTP 状态码到 stdout。
   local method="$1" path="$2" body="${3:-}"
-  local curl_args=(-sS --connect-timeout 5 --max-time 20 -o /tmp/nm-api.out -w '%{http_code}')
+  local curl_args=(-sS --connect-timeout 5 --max-time 20 -o /dev/null -w '%{http_code}')
   [ -z "$NM_API_TOKEN" ] || curl_args+=(-H "Authorization: Bearer $NM_API_TOKEN")
   [ "$method" = "GET" ] || curl_args+=(-H 'Content-Type: application/json')
   [ -z "$body" ] || curl_args+=(--data-binary "$body")
@@ -74,19 +73,27 @@ api_call() {
 
 do_uninstall() {
   log "B7: uninstalling Node Manager (sing-box package preserved)"
-  systemctl stop node-manager 2>/dev/null || true
-  systemctl disable node-manager 2>/dev/null || true
-  rm -f "$SERVICE_FILE"
+  systemctl stop node-manager 2>/dev/null ||
+    fail "could not stop Node Manager; state was preserved"
+  if systemctl is-active --quiet node-manager; then
+    fail "Node Manager is still running; state was preserved"
+  fi
 
   # 备份状态目录后再删除，便于事后排查或重装恢复
   if [ -d "$NM_DATA_DIR" ]; then
     install -d -m 0750 "$NM_BACKUP_DIR"
-    local backup="${NM_BACKUP_DIR}/data-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
-    tar -czf "$backup" -C "$(dirname "$NM_DATA_DIR")" "$(basename "$NM_DATA_DIR")" 2>/dev/null || true
-    chmod 0600 "$backup"
+    local backup
+    backup="$(mktemp "${NM_BACKUP_DIR}/data-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.tar.gz")"
+    if ! tar -czf "$backup" -C "$(dirname "$NM_DATA_DIR")" "$(basename "$NM_DATA_DIR")" ||
+       ! tar -tzf "$backup" >/dev/null; then
+      rm -f -- "$backup"
+      fail "state backup could not be created and verified; state was preserved"
+    fi
     log "state directory backed up to $backup"
     rm -rf -- "$NM_DATA_DIR"
   fi
+  systemctl disable node-manager 2>/dev/null || true
+  rm -f -- "$SERVICE_FILE"
   rm -rf -- "$NM_CONFIG_DIR" "$APP_DIR" "$NM_REVISIONS_DIR"
   systemctl daemon-reload
   log "Node Manager uninstalled; run 'bash install.sh' to reinstall"
@@ -94,25 +101,15 @@ do_uninstall() {
 
 do_rollback() {
   log "B7: rolling back sing-box config to last known good revision"
-  # 优先通过 API 走 revision.py 的回滚逻辑（含归档、状态更新、告警）
-  if curl -fsS --connect-timeout 5 --max-time 20 \
-       -o /dev/null "http://127.0.0.1:8088/health" 2>/dev/null; then
-    local code
-    code="$(api_call POST /api/agent/revision/rollback)"
-    case "$code" in
-      200) log "rollback completed via API" ; return 0 ;;
-      *) fail "API rollback failed (http $code); falling back to file-level rollback" ;;
-    esac
+  # 通过 Agent 一并回滚配置和用户注册表，并由 Agent 恢复未决事务。
+  local code
+  if ! code="$(api_call POST /api/agent/revision/rollback)"; then
+    fail "rollback request did not complete; check the Agent and revision state before retrying"
   fi
-
-  # 节点离线时直接用 last_good.json 覆盖 config.json 并重启 sing-box
-  local last_good="$NM_REVISIONS_DIR/last_good.json"
-  [ -f "$last_good" ] || fail "no last_good.json found at $last_good; nothing to roll back to"
-  command -v sing-box >/dev/null 2>&1 || fail "sing-box not installed"
-  sing-box check -c "$last_good" || fail "last_good.json failed sing-box check; refusing to apply"
-  install -o root -g sing-box -m 0640 "$last_good" "$NM_SINGBOX_CONFIG"
-  systemctl restart sing-box 2>/dev/null || true
-  log "rolled back to $last_good and restarted sing-box"
+  case "$code" in
+    200) log "rollback completed via API" ;;
+    *) fail "API rollback failed (http $code); check the runtime recovery status" ;;
+  esac
 }
 
 do_recover() {

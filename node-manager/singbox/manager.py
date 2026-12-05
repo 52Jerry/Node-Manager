@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from config import config
 from models.request import PROVISIONING_PROTOCOLS
+from monitor.expiration_observation import ExpirationConnections
 from protocols import (
     ProtocolData,
     bitbrowser,
@@ -1908,34 +1909,26 @@ def _add_expiration_rule(data: dict[str, Any], registry: dict[str, Any], user_id
 
 
 def _connections_to_close_for_expired_users(
-    registry: dict[str, Any], user_ids: set[str]
+    registry: dict[str, Any], user_ids: set[str], *, use_collector_snapshot: bool = False
 ) -> set[str]:
     """获取到期用户的现有连接，API 不可用时留待下一轮重试。"""
     if not user_ids:
         return set()
-    snapshot = singbox_api.get_connections()
-    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("connections"), list):
-        logger.warning("could not inspect sing-box connections for expired users")
-        return set()
+    if use_collector_snapshot:
+        from monitor.traffic import get_expiration_connections
 
-    # Index expired identities once instead of scanning all users per connection.
+        index = get_expiration_connections()
+        if index is None:
+            return set()
+    else:
+        snapshot = singbox_api.get_connections()
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("connections"), list):
+            logger.warning("could not inspect sing-box connections for expired users")
+            return set()
+        index = ExpirationConnections.from_rows(snapshot["connections"], USER_OUTBOUND_PREFIX)
     outbound_tags = {f"{USER_OUTBOUND_PREFIX}{user_id}" for user_id in user_ids}
     auth_names = set().union(*(_user_auth_names(registry, user_id) for user_id in user_ids))
-    auth_fields = ("inboundUser", "inbound_user", "authUser", "auth_user", "user")
-    connection_ids: set[str] = set()
-    for connection in snapshot["connections"]:
-        if not isinstance(connection, dict) or not connection.get("id"):
-            continue
-        if any(tag in outbound_tags for tag in (connection.get("chains") or [])):
-            connection_ids.add(str(connection["id"]))
-            continue
-        metadata = connection.get("metadata")
-        candidates = [connection.get(field) for field in auth_fields]
-        if isinstance(metadata, dict):
-            candidates.extend(metadata.get(field) for field in auth_fields)
-        if any(value is not None and str(value) in auth_names for value in candidates):
-            connection_ids.add(str(connection["id"]))
-    return connection_ids
+    return index.matching(outbound_tags, auth_names)
 
 
 def _archive_user(data: dict[str, Any], registry: dict[str, Any], user_id: str, now: datetime) -> None:
@@ -1984,25 +1977,18 @@ def process_user_expirations(now: datetime | None = None) -> int:
     current_time = _as_utc(now) or datetime.now(timezone.utc)
     with _config_read_lock():
         current_registry = read_registry()
-    expired_user_ids = {
-        user_id
-        for user_id, metadata in current_registry.get("users", {}).items()
-        if isinstance(metadata, dict)
-        and (expires_at := _as_utc(metadata.get("expiresAt"))) is not None
-        and expires_at <= current_time
-    }
-    if not expired_user_ids:
-        return 0
-    connections_to_close = _connections_to_close_for_expired_users(
-        current_registry, expired_user_ids
-    )
-
-    # The scheduler runs every five seconds. Only enter the durable writer when
-    # an expired user still needs a reject rule; already blocked users still
-    # have their live connections inspected and closed above.
-    with _config_read_lock():
+        expired_user_ids = {
+            user_id
+            for user_id, metadata in current_registry.get("users", {}).items()
+            if isinstance(metadata, dict)
+            and (expires_at := _as_utc(metadata.get("expiresAt"))) is not None
+            and expires_at <= current_time
+        }
+        if not expired_user_ids:
+            return 0
         current_config = read_config()
-        current_registry = read_registry()
+    # The scheduler runs every five seconds. Only enter the durable writer when
+    # an expired user still needs a reject rule.
     rules = current_config.get("route", {}).get("rules", [])
     pending = any(
         not isinstance((metadata := current_registry.get("users", {}).get(user_id)), dict)
@@ -2030,6 +2016,18 @@ def process_user_expirations(now: datetime | None = None) -> int:
         return changed
 
     changed = mutate_config(apply) if pending else 0
+    if pending:
+        with _config_read_lock():
+            current_registry = read_registry()
+    blocked_ids = {
+        user_id for user_id in expired_user_ids
+        if (metadata := _registry_user(current_registry, user_id)).get(EXPIRATION_BLOCKED_KEY) is True
+        and (expires_at := _as_utc(metadata.get("expiresAt"))) is not None
+        and expires_at <= current_time
+    }
+    connections_to_close = _connections_to_close_for_expired_users(
+        current_registry, blocked_ids, use_collector_snapshot=True
+    )
     for connection_id in connections_to_close:
         if not singbox_api.close_connection(connection_id):
             logger.warning("could not close expired user connection %s", connection_id)

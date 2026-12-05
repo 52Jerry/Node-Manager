@@ -127,7 +127,7 @@ sing-box 的默认值通常等价于 AEAD，但建议在回归测试中固定验
 
 ### 4.2 控制面强瓶颈：整个 traffic.json 重写 + fsync
 
-`_write_store()` 在每次采样中：
+`_write_store()` 在账本需要持久化时：
 
 - `json.dump` 整个用户计数和全部连接；
 - `flush + fsync`；
@@ -144,15 +144,17 @@ sing-box 的默认值通常等价于 AEAD，但建议在回归测试中固定验
 3. 将 `connections` 保持为内存短生命周期状态，不进入持久账本。
 4. `synchronous=NORMAL` + 批量事务，不要每个采样都全量 fsync。
 
-本次已实现第一层拆分：runtime 模式下 `traffic.json` 只保留用户累计计数器、
-原生计数基线和采样时间；连接表写入独立的 `traffic.connections.json`。
-连接文件是可重建的短期观测数据，丢失不会改变累计计费；非 runtime 模式
-仍保持单文件，避免破坏连接增量计费基线。
+启用拆分的 runtime 模式将在线连接表留在内存。`traffic.json` 继续原子持久化
+用户累计用量、原生计数基线、采样时间和配额状态。有连接数上限的用户还会保存
+已准入的连接 ID。非 runtime 模式继续记录连接增量计费基线。
+只采集原生计数的轮次，若计数和账本内容均无变化，会在内存更新该账本版本的计费观测时间。
+新计数、计数退役和连接策略变更仍按各自采集路径持久化。
 
 仓库示例配置已启用拆分和 5 秒连接采样；未显式配置这两个键的旧部署仍回退到
 单文件、每轮采样，升级不会自动改变其计费路径。
 
-本地 Windows 合成基准（5,000 用户、20,000 连接，非线上压测）：
+以下是旧版连接文件落盘方案的本地 Windows 合成基准（5,000 用户、20,000 连接）。
+内存方案去掉了连接文件的写入和读取，生产收益仍需灰度验证。
 
 | 路径 | 合成结果 |
 | --- | --- |
@@ -233,8 +235,8 @@ sing-box 的默认值通常等价于 AEAD，但建议在回归测试中固定验
   `monitoring.hotspot_sample_interval_seconds`（30–3600 秒）。它仍与计费和
   配额路径完全隔离。
 - runtime 模式支持 `monitoring.split_connection_store: true` 和
-  `monitoring.connection_sample_interval_seconds`。连接快照单独写入，
-  未到期时只更新用户计费账本，不再调用 `/connections`、不再重写连接表。
+  `monitoring.connection_sample_interval_seconds`。连接采样成功后发布内存快照，
+  其余轮次按是否有持久数据变化更新用户计费账本或内存观测时间。
 - 连接采样失败或尚未到期时，不会清空已有策略状态；下一次到期采样会重新
   计算源 IP、连接数限制和流量封禁。
 
@@ -322,14 +324,13 @@ systemctl show sing-box -p LimitNOFILE
 ## 7. 拆分存储的上线与回滚
 
 - `traffic.json` 是计费账本，备份和恢复必须优先保证。
-- `traffic.connections.json` 是在线明细快照，可丢失、可重建；不应把它当成
-  计费依据。
-- 快照损坏、缺失或与计费账本的连接采样时间不匹配时，连接数显示为不可用。
-  原生计费账本仍可读，下次成功采集会重建快照并继续执行配额。
+- 在线快照重启后由下一次成功连接采样重建。预热期间在线连接数显示为不可用，
+  原生计费继续以持久化基线计算增量。
+- 升级时首次成功采样可从旧 `traffic.connections.json` 恢复已有准入优先级。
+  旧文件会保留原样，新的采样轮次只写计费账本。
 - 回滚到旧版本时，旧代码会忽略连接快照文件，并从 `traffic.json` 恢复用户
   累计计数和原生计数基线；在线明细会在下一次连接采样后重新出现。
-- 若从拆分模式切回单文件，保留两个文件即可；下一次单文件写入会把连接表
-  重新放回 `traffic.json`。
+- 若关闭拆分，下一次成功连接采样会把连接表重新放回 `traffic.json`。
 - 上线前先在灰度节点比较 `traffic_persistence`、`collector_connections`、
   `collector_native`、`collector_projection` 和配额封禁时延。
 

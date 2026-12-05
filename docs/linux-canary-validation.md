@@ -39,7 +39,6 @@ CORE_CONFIG=/etc/sing-box/config.json
 STATE_DIR=/var/lib/node-manager
 RUNTIME_DIR="$STATE_DIR/runtime"
 LEDGER="$STATE_DIR/traffic.json"
-SNAPSHOT="$STATE_DIR/traffic.connections.json"
 SOCKET=/run/sing-box/users.sock
 EVIDENCE=$(mktemp -d /var/tmp/node-manager-canary.XXXXXXXX)
 read -rsp 'Canary Node Manager token: ' agent_token
@@ -189,12 +188,11 @@ nm "$AGENT_HTTP/api/singbox/tasks/$task_id/result" |
 
 ## 4. 分账、计费和配额
 
-用 A 持续经过可控测试流量源。先观察无流量的几轮采样，再分别测试上传、下载、连接关闭、续费清零与配额执行。`GET /api/user/<id>/traffic` 会触发采集，测后台采样节奏时用心跳或账本元数据。
+用 A 持续经过可控测试流量源。先观察无流量的几轮采样，再分别测试上传、下载、连接关闭、续费清零与配额执行。`GET /api/user/<id>/traffic` 默认读取最近快照。心跳中的流量采集时间反映最近采样，账本中的时间反映最近落盘的采样。
 
 ```bash
-sudo jq '{format:.connectionStorage, collectedAt, connectionsCollectedAt, connectionCount,
+sudo jq '{format:.connectionStorage, collectedAt,
           storedSessions:(.connections|length), native:(.runtimeCounters != null)}' "$LEDGER"
-sudo jq '{collectedAt, online:([.connections[] | select(.online != false)]|length)}' "$SNAPSHOT"
 nm "$AGENT_HTTP/api/agent/heartbeat" |
   jq '{connections, connectionsCollectedAt, connectionsAvailable, enforcementAvailable,
        traffic:{source:.traffic.source, total:.traffic.total, collectedAt:.traffic.collectedAt}}'
@@ -206,28 +204,9 @@ nm "$AGENT_HTTP/api/user/$test_a/traffic" |
   jq '{upload, download, total, status, connectionAvailable, connectionsCollectedAt}'
 ```
 
-- **通过标准：** 分账时账本标记为 `separate`、账本连接表为空，原生累计用量时间与连接时间独立推进。取相同 `connectionsCollectedAt` 的成功样本比较磁盘与心跳，计数一致。重复采集不重复入账，关连接后仍记录尾量。用 `POST /api/user/<id>/traffic/reset`（必带幂等键，请求体可为 `{}`）或已接入的续费流程清零，再采集不会加回旧用量。超额账户连接按规则关闭，持续观察到新连接被拒绝，B 不受影响。使用不同的可信来源 IP 及多个会话分别验证 `maxSourceIps` 与 `maxConnections`。
-- **故障演练：** 仅在隔离节点替换可重建的快照，保留真实账本。文件名根据实际配置核对，尤其是 `NODE_MANAGER_CONNECTION_STORE` 覆盖。建议刚完成一轮连接采样就执行并记录时间，避免后台重建掩盖故障。如果没有观察到故障窗口，重做一次并以仓库回归补充佐证。
-
-```bash
-(
-  set -euo pipefail
-  ledger_path=$(sudo realpath -- "$LEDGER")
-  snapshot_path=$(sudo realpath -- "$SNAPSHOT")
-  test "$ledger_path" != "$snapshot_path"
-  sudo test -f "$SNAPSHOT"
-  sudo cp -a -- "$SNAPSHOT" "$EVIDENCE/last-valid-connections.json"
-  temporary=$(sudo mktemp -- "${SNAPSHOT}.canary.XXXXXXXX")
-  printf '{broken\n' | sudo tee "$temporary" >/dev/null
-  sudo chown --reference="$SNAPSHOT" -- "$temporary"
-  sudo chmod --reference="$SNAPSHOT" -- "$temporary"
-  sudo mv -T -- "$temporary" "$SNAPSHOT"
-)
-nm "$AGENT_HTTP/api/agent/heartbeat" |
-  jq '{connections, connectionsAvailable, enforcementAvailable, collectedAt:.traffic.collectedAt}'
-```
-
-**故障通过标准：** 损坏窗口内连接观测显示不可用（心跳可保留最后已知值），计费账本仍可读。让 A 处于有流量或跨过配额阈值的状态，确认下次成功采集重建快照、原生累计用量推进、配额继续执行。把 `SNAPSHOT` 移出原路径可重复验证缺失场景。Clash API 暂不可用的演练另做一轮，预期累计流量仍更新、连接观测和策略执行健康降级，既有策略保留。两个测试都用新采样重建快照。
+- 分账通过时 `traffic.json` 标记为 `memory`，连接表为空，原生累计用量时间与心跳的连接时间独立推进。重复采集不重复入账，断连后仍记录尾量。用 `POST /api/user/<id>/traffic/reset`（必带幂等键，请求体可为 `{}`）或已接入的续费流程清零，再采集不会加回旧用量。确认超额连接被关闭，新连接被拒绝，B 仍可使用。用不同的可信来源 IP 和多个会话分别验证 `maxSourceIps` 与 `maxConnections`。
+- 只采原生计数的轮次中，如果累计用量、基线和计数器退役状态均未变化，心跳的 `traffic.collectedAt` 继续推进，账本文件保持原样。发生计费或基线变更后核对账本中的累计用量和基线一起推进。
+- 在隔离节点维持 A 的长连接，仅重启 Agent，确认 sing-box 的 PID 与 `instanceId` 一致。首个成功连接采样会恢复在线明细。核对重启前后的累计用量与核心原生计数差值，确认新用量只计入一次。Clash API 暂不可用时，累计流量仍更新，连接观测降级，既有封禁保留。恢复后确认配额和到期连接可再次执行断连。
 
 ## 5. 并发、验收记录和放量门槛
 
@@ -249,6 +228,8 @@ sudo journalctl -u "$AGENT_UNIT" -u "$CORE_UNIT" --since '15 minutes ago' --no-p
 ```
 
 记录吞吐、建连 P95、TCP 重传增量、CPU/RSS、心跳 P95 和错误率。采集阶段重点观察 `collector_sample`、`collector_native`、`collector_connections`、`traffic_persistence`、`collector_enforcement`。队列用任务 `createdAt` 与开始/完成时刻测量等待或端到端耗时，保持前后口径一致。现有阶段聚合值包含平均、最大、末次和调用数，P95/P99 需要原始样本。封禁耗时从越过配额阈值到最后一条目标连接断开实测。
+
+心跳中的 `deadOutbounds` 是后台 TCP 连通性检查的结果。同地址、同端口的出站每轮共享一次探测，失败分别记录到各自的用户。认证、实际转发和出口 IP 仍按第 3 节用测试账号验证。
 
 **通过标准：** 功能和故障演练全部通过，计费无重计或漏记、无不相关会话断开、无未决任务和持续积压。使用 [审计验收指标](SINGBOX_CRUD_AND_CONCURRENCY_AUDIT_20261205.md#6-验收指标) 作为目标：采样耗时 P95 小于采样间隔的 50%，队列年龄 P95 小于 1 秒且 P99 小于 5 秒，封禁到连接关闭 P95 小于 5 秒。吞吐、建连延迟、重传和资源占用与基线对比，超出事先记录的容量与时延预算时暂停放量。尤其要验证示例 5 秒连接轮询能否满足封禁目标，按实测调整，不用配置值替代验收。
 

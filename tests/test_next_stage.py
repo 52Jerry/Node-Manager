@@ -1038,10 +1038,12 @@ class ManagerTestCase(unittest.TestCase):
             ]
         }
         with (
-            patch.object(manager.singbox_api, "get_connections", return_value=snapshot),
+            patch.object(manager.singbox_api, "get_connections", return_value=snapshot) as fetch,
             patch.object(manager.singbox_api, "close_connection", return_value=True) as close,
         ):
+            self.assertTrue(traffic.collect_traffic())
             self.assertEqual(manager.process_user_expirations(now), 1)
+        fetch.assert_called_once_with()
         close.assert_called_once_with("expired-connection")
         blocked = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.assertEqual(blocked["route"]["rules"][0]["action"], "reject")
@@ -1055,6 +1057,39 @@ class ManagerTestCase(unittest.TestCase):
         self.assertEqual(manager.get_user_connection("expiring-user")["success"], True)
         current = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.assertFalse(any(rule.get("action") == "reject" for rule in current["route"]["rules"]))
+
+    def test_expiration_blocks_without_a_snapshot_and_retries_closing_on_fresh_observations(self):
+        manager.create_user("expire-retry", ["socks"], socks_username="legacy-login")
+        now = datetime.now(timezone.utc)
+        registry = manager.read_registry()
+        registry["users"]["expire-retry"]["expiresAt"] = (now - timedelta(seconds=1)).isoformat()
+        manager._write_registry(registry)
+
+        snapshot = {"connections": [
+            {"id": "expired-session", "metadata": {"user": "legacy-login"}},
+            {"id": "active-session", "chains": ["node-manager-out:active"]},
+        ]}
+        with (
+            patch.object(traffic, "_expiration_observation", None),
+            patch.object(manager.singbox_api, "get_connections", side_effect=[None, snapshot]) as fetch,
+            patch.object(manager.singbox_api, "close_connection", side_effect=[False, True]) as close,
+        ):
+            self.assertEqual(manager.process_user_expirations(now), 1)
+            self.assertTrue(manager.read_registry()["users"]["expire-retry"][manager.EXPIRATION_BLOCKED_KEY])
+            fetch.assert_not_called()
+            close.assert_not_called()
+
+            self.assertFalse(traffic.collect_traffic())
+            self.assertEqual(manager.process_user_expirations(now), 0)
+            close.assert_not_called()
+
+            self.assertTrue(traffic.collect_traffic())
+            self.assertEqual(manager.process_user_expirations(now), 0)
+            self.assertEqual(manager.process_user_expirations(now), 0)
+
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual([call.args for call in close.call_args_list],
+                         [("expired-session",), ("expired-session",)])
 
     def test_expired_connection_matching_indexes_identities_once(self):
         registry = {"users": {
@@ -1896,7 +1931,12 @@ class ApiTestCase(unittest.TestCase):
                          "host": "example.com"},
         }]}
         with patch.object(traffic.singbox_api, "get_connections", return_value=snapshot):
+            self.assertTrue(traffic.collect_traffic())
+        with patch.object(traffic, "collect_traffic") as collect, \
+             patch.object(traffic, "_write_store") as write:
             response = self.client.get("/api/user/live-api/traffic", headers=headers)
+        collect.assert_not_called()
+        write.assert_not_called()
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
         self.assertTrue(body["available"])
@@ -1917,13 +1957,52 @@ class ApiTestCase(unittest.TestCase):
             "destinationIp": "203.0.113.20", "destinationPort": 443, "host": "example.com",
         }])
         with patch.object(traffic.singbox_api, "get_connections", return_value=None):
-            response = self.client.get("/api/user/live-api/traffic", headers=headers)
+            self.assertFalse(traffic.collect_traffic())
+        response = self.client.get("/api/user/live-api/traffic", headers=headers)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertFalse(response.json()["available"])
         self.assertEqual(response.json()["sourceIpVisibility"], "unavailable")
         self.assertIsNone(response.json()["missingSourceConnections"])
         self.assertIsNone(response.json()["onlineConnections"])
         self.assertEqual(response.json()["trafficLimitBytes"], 200 * 1024 ** 3)
+
+    def test_traffic_query_without_snapshot_does_not_collect_or_initialize_history(self):
+        headers = {"Authorization": "Bearer test-token"}
+        missing_history = self.registry_path.parent / "missing-runtime"
+        with patch.dict(os.environ, {"NODE_MANAGER_RUNTIME_STATE_DIR": str(missing_history)}), \
+             patch("singbox.runtime_client.enabled", return_value=True), \
+             patch.object(traffic, "collect_traffic") as collect:
+            result = self.client.get("/api/user/no-sample/traffic", headers=headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertFalse(result.json()["available"])
+        self.assertIsNone(result.json()["collectedAt"])
+        self.assertFalse(self.traffic_path.exists())
+        self.assertFalse(missing_history.exists())
+        collect.assert_not_called()
+
+    def test_traffic_query_reads_existing_archived_usage_without_opening_a_writer(self):
+        import runtime_history
+
+        headers = {"Authorization": "Bearer test-token"}
+        archive = self.registry_path.parent / "test-archive"
+        with patch.dict(os.environ, {"NODE_MANAGER_RUNTIME_STATE_DIR": str(archive)}), \
+             patch("singbox.runtime_client.enabled", return_value=True):
+            runtime_history.archive_usage({"archived": {"upload": 12, "download": 34}})
+            with patch.object(runtime_history, "database", side_effect=AssertionError("read only")):
+                result = self.client.get("/api/user/archived/traffic", headers=headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["total"], 46)
+
+    def test_node_traffic_refresh_requires_auth_and_reuses_the_previous_attempt(self):
+        headers = {"Authorization": "Bearer test-token"}
+        endpoint = "/api/node/traffic/refresh"
+        with patch.object(traffic, "_last_collection_finished_at", None), \
+             patch.object(traffic.singbox_api, "get_connections",
+                          return_value={"connections": []}) as connections:
+            self.assertIn(self.client.post(endpoint).status_code, (401, 403))
+            self.assertEqual(self.client.post(endpoint, headers=headers).json(), {"status": "collected"})
+            self.assertEqual(self.client.post(endpoint, headers=headers).json(), {"status": "rate_limited"})
+        connections.assert_called_once_with()
 
     def test_delete_archived_or_missing_user_is_idempotent(self):
         headers = {"Authorization": "Bearer test-token", "Idempotency-Key": "revoke:archived"}
@@ -2288,8 +2367,8 @@ class TrafficTestCase(unittest.TestCase):
               patch.object(traffic.singbox_api, "get_connections", side_effect=[
                   {"connections": initial}, {"connections": [sixth, *initial]}]),
               patch.object(traffic.singbox_api, "close_connection", return_value=True) as close):
-            first = traffic.get_user_traffic("five")
-            second = traffic.get_user_traffic("five")
+            first = traffic.get_user_traffic("five", refresh=True)
+            second = traffic.get_user_traffic("five", refresh=True)
         self.assertEqual(len(first["onlineConnections"]), 16)
         self.assertEqual(len(first["activeSourceIps"]), 5)
         self.assertEqual(first["sourceIpVisibility"], "observed")
@@ -2311,7 +2390,7 @@ class TrafficTestCase(unittest.TestCase):
             "metadata": {"sourceIP": "172.16.208.118", "sourcePort": 10000 + index,
                          "realIP": f"192.0.2.{index}", "deviceId": str(index)}} for index in range(40)]}
         with patch.object(traffic.singbox_api, "get_connections", return_value=snapshot):
-            result = traffic.get_user_traffic("relay")
+            result = traffic.get_user_traffic("relay", refresh=True)
         self.assertEqual(result["sourceIpVisibility"], "relay_detected")
         self.assertEqual(result["suspectedRelaySourceIps"], ["172.16.208.118"])
         self.assertEqual(result["activeSourceIps"], ["172.16.208.118"])
@@ -2348,7 +2427,7 @@ class TrafficTestCase(unittest.TestCase):
               patch.object(traffic.singbox_api, "close_connection", return_value=True) as close):
             traffic.collect_traffic()
             traffic.collect_traffic()
-            result = traffic.get_user_traffic("five")
+            result = traffic.get_user_traffic("five", refresh=True)
         self.assertEqual(result["activeSourceIps"], [f"192.0.2.{index}" for index in range(2, 7)])
         self.assertEqual(result["blockedSourceIps"], [])
         close.assert_called_once_with("6")
@@ -2365,12 +2444,12 @@ class TrafficTestCase(unittest.TestCase):
             {"id": "other-session", "chains": ["node-manager-out:other-user"]},
         ]}
         with patch.object(traffic.singbox_api, "get_connections", side_effect=[snapshot, {"connections": []}]):
-            first = traffic.get_user_traffic("live-user")
+            first = traffic.get_user_traffic("live-user", refresh=True)
             self.assertEqual(len(first["onlineConnections"]), 2)
             self.assertEqual(first["onlineConnections"][0]["sourcePort"], "12000")
             self.assertEqual(first["onlineConnections"][0]["protocol"], "VLESS")
             self.assertEqual(first["activeSourceIps"], ["198.51.100.10"])
-            second = traffic.get_user_traffic("live-user")
+            second = traffic.get_user_traffic("live-user", refresh=True)
             self.assertEqual(second["onlineConnections"], [])
             self.assertEqual(second["activeSourceIps"], ["198.51.100.10"])
             self.assertEqual(second["total"], 41)
@@ -2383,7 +2462,7 @@ class TrafficTestCase(unittest.TestCase):
              "metadata": {"sourceIP": "192.0.2.2"}},
         ]}
         with patch.object(traffic.singbox_api, "get_connections", return_value=snapshot):
-            result = traffic.get_user_traffic("shared")
+            result = traffic.get_user_traffic("shared", refresh=True)
         self.assertTrue(result["connectionLimitSupported"])
         self.assertTrue(all(item["deviceId"] is None for item in result["onlineConnections"]))
         credentials = {item["credentialId"] for item in result["onlineConnections"]}
@@ -2421,7 +2500,7 @@ class TrafficTestCase(unittest.TestCase):
         with (patch.object(traffic.singbox_api, "get_connections", return_value=snapshot),
               patch.object(traffic, "get_user_policies", return_value={"limited": {"maxConnections": 1}}),
               patch.object(traffic.singbox_api, "close_connection", return_value=False)):
-            result = traffic.get_user_traffic("limited")
+            result = traffic.get_user_traffic("limited", refresh=True)
         self.assertFalse(result["available"])
         self.assertIsNone(result["onlineConnections"])
 
@@ -2435,7 +2514,7 @@ class TrafficTestCase(unittest.TestCase):
              "metadata": {"destinationIP": "not-an-ip"}},
         ]}
         with patch.object(traffic.singbox_api, "get_connections", return_value=snapshot):
-            result = traffic.get_user_traffic("live-user")
+            result = traffic.get_user_traffic("live-user", refresh=True)
         sessions = {item["id"]: item for item in result["onlineConnections"]}
         self.assertEqual(sessions["ipv6"]["destinationIp"], "2001:db8::1")
         self.assertEqual(sessions["ipv6"]["destinationPort"], 443)
@@ -2456,7 +2535,7 @@ class TrafficTestCase(unittest.TestCase):
               patch.object(traffic, "get_user_policies", return_value={
                   "live-user": {"trafficLimitBytes": 200 * 1024 ** 3, "maxSourceIps": 5}
               })):
-            result = traffic.get_user_traffic("live-user")
+            result = traffic.get_user_traffic("live-user", refresh=True)
             self.assertFalse(result["available"])
             self.assertIsNone(result["onlineConnections"])
             self.assertEqual(result["trafficLimitBytes"], 200 * 1024 ** 3)
@@ -2530,7 +2609,7 @@ class TrafficTestCase(unittest.TestCase):
 
         self.assertEqual(first["total"], 30)
         self.assertEqual(second["total"], 70)
-        read_store.assert_called_once_with()
+        read_store.assert_called_once_with(include_connections=True)
 
     def test_delete_traffic_uses_the_collection_transaction_lock(self):
         self.traffic_path.write_text(

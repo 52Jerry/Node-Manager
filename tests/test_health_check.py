@@ -108,7 +108,7 @@ class HealthCheckTests(unittest.TestCase):
     def test_bulk_outage_keeps_full_review_list_but_bounds_log_samples(self):
         outbounds = [self.outbound(str(user)) for user in range(200)]
         with patch.object(health_check.logger, "warning") as warning:
-            self.run_rounds([outbounds], [False] * 200, fail_threshold=1)
+            self.run_rounds([outbounds], [False], fail_threshold=1)
         self.assertEqual(len(health_check.get_dead_outbounds()), 200)
         self.assertEqual(warning.call_count, 12)
         self.assertEqual(sum("[DEAD]" in call.args[0] for call in warning.call_args_list), 10)
@@ -117,7 +117,7 @@ class HealthCheckTests(unittest.TestCase):
         outbound = self.outbound()
         self.run_rounds([[outbound]] * 4, [False, False, True, False])
         self.assertEqual(health_check.get_dead_outbounds(), [])
-        self.assertEqual(health_check._failure_counts, {outbound["tag"]: 1})
+        self.assertEqual(health_check._failure_counts, {(outbound["tag"], "socks.invalid", 1080): 1})
         health_check._record_probe_result(outbound, False, 2)
         self.assertEqual(len(health_check.get_dead_outbounds()), 1)
 
@@ -142,6 +142,37 @@ class HealthCheckTests(unittest.TestCase):
         health_check._record_probe_result(removed, False, 1)
         self.run_rounds([[kept]], [False], fail_threshold=1)
         self.assertEqual([item["tag"] for item in health_check.get_dead_outbounds()], [kept["tag"]])
+
+    def test_rebinding_does_not_carry_over_dead_state_or_consecutive_failures(self):
+        previous = self.outbound()
+        rebound = self.outbound(port=1081)
+        health_check._record_probe_result(previous, False, 1)
+        health_check._record_probe_result(previous, False, 2)
+
+        self.run_rounds([[rebound]], [False], fail_threshold=2)
+
+        self.assertEqual(health_check.get_dead_outbounds(), [])
+        self.assertEqual(health_check._failure_counts, {(rebound["tag"], "socks.invalid", 1081): 1})
+
+    def test_malformed_managed_endpoint_does_not_clear_prior_results(self):
+        health_check._record_probe_result(self.outbound(), False, 1)
+        with patch.object(health_check, "read_config", return_value={"outbounds": [
+            {"tag": self.outbound()["tag"], "type": "socks",
+             "server": "socks.invalid", "server_port": "invalid"},
+        ]}):
+            self.assertIsNone(health_check._extract_outbounds())
+        self.assertEqual(len(health_check.get_dead_outbounds()), 1)
+
+    def test_shared_tcp_endpoint_uses_one_probe_and_updates_each_user(self):
+        outbounds = [self.outbound(str(user)) for user in range(10)]
+        with patch.object(health_check, "stop_event", StopAfterWaits(2)), \
+                patch.object(health_check, "_extract_outbounds", return_value=outbounds), \
+                patch.object(health_check, "_check_tcp", return_value=False) as probe:
+            health_check._health_check_loop(1, 2, 0.1, 2)
+
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual({item["userId"] for item in health_check.get_dead_outbounds()},
+                         {str(user) for user in range(10)})
 
     def test_record_limit_preserves_recent_failures_and_refreshes_existing_tag(self):
         with patch.object(health_check, "MAX_DEAD_OUTBOUNDS", 3):
@@ -204,7 +235,7 @@ class HealthCheckTests(unittest.TestCase):
         return create
 
     def test_one_executor_is_reused_across_batches_and_check_rounds(self):
-        outbounds = [self.outbound(str(user)) for user in range(5)]
+        outbounds = [self.outbound(str(user), port=1080 + user) for user in range(5)]
         created = []
         factory = self.executor_factory(created)
         as_completed = health_check.concurrent.futures.as_completed
@@ -221,7 +252,7 @@ class HealthCheckTests(unittest.TestCase):
 
     def test_stop_after_current_batch_prevents_submitting_next_batch(self):
         stop_event = threading.Event()
-        outbounds = [self.outbound(str(user)) for user in range(5)]
+        outbounds = [self.outbound(str(user), port=1080 + user) for user in range(5)]
         created = []
         factory = self.executor_factory(created)
 
@@ -238,17 +269,36 @@ class HealthCheckTests(unittest.TestCase):
         extract.assert_called_once_with()
         created[0].shutdown.assert_called_once_with(wait=True)
 
-    def test_executor_is_closed_on_probe_error_and_workers_remain_capped(self):
+    def test_probe_error_preserves_evidence_and_does_not_stop_next_round(self):
         created = []
         factory = self.executor_factory(created)
-        with patch.object(health_check, "stop_event", StopAfterWaits(1)), \
+        with patch.object(health_check, "stop_event", StopAfterWaits(2)), \
                 patch.object(health_check, "_extract_outbounds", return_value=[self.outbound()]), \
-                patch.object(health_check, "_check_tcp", side_effect=RuntimeError("probe failed")), \
+                patch.object(health_check, "_check_tcp", side_effect=[RuntimeError("probe failed"), False]) as probe, \
                 patch.object(health_check.concurrent.futures, "ThreadPoolExecutor", side_effect=factory) as constructor:
-            with self.assertRaisesRegex(RuntimeError, "probe failed"):
-                health_check._health_check_loop(1, 2, 0.1, 100)
+            health_check._health_check_loop(1, 2, 0.1, 100)
         constructor.assert_called_once_with(max_workers=50, thread_name_prefix="health-probe")
         created[0].shutdown.assert_called_once_with(wait=True)
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(health_check.get_dead_outbounds(), [])
+
+    def test_health_checker_can_restart_and_does_not_start_duplicate_threads(self):
+        stop_event = threading.Event()
+        with patch.object(health_check, "stop_event", stop_event), \
+                patch.object(health_check, "collector_thread", None), \
+                patch.object(health_check, "_health_check_loop", side_effect=lambda *_: stop_event.wait(3)):
+            try:
+                health_check.start_health_checker()
+                first = health_check.collector_thread
+                health_check.start_health_checker()
+                self.assertIs(health_check.collector_thread, first)
+                health_check.stop_health_checker()
+                self.assertFalse(first.is_alive())
+                health_check.start_health_checker()
+                self.assertIsNot(health_check.collector_thread, first)
+                self.assertTrue(health_check.collector_thread.is_alive())
+            finally:
+                health_check.stop_health_checker()
 
 
 if __name__ == "__main__":

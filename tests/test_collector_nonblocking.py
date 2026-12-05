@@ -1,7 +1,7 @@
 """Slow accepted writes must not freeze accounting or misdate telemetry."""
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from threading import Condition
+from threading import Condition, Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import unittest
@@ -9,6 +9,7 @@ import unittest
 import test_manager_read_snapshot as fixtures
 from test_next_stage import traffic
 from monitor.enforcement_wait import PendingEnforcement
+from monitor.expiration_observation import ExpirationConnections
 import runtime_write_queue as queue
 
 
@@ -85,6 +86,69 @@ def test_native_only_sample_does_not_clear_or_reapply_connection_enforcement():
     close.assert_not_called()
 
 
+def test_concurrent_manual_refresh_coalesces_with_background_collection():
+    started, release = Event(), Event()
+
+    def sample():
+        started.set()
+        assert release.wait(2)
+        return True
+
+    with patch.object(traffic, "_last_collection_finished_at", None), \
+         patch.object(traffic, "_collect_traffic", side_effect=sample) as collect, \
+         ThreadPoolExecutor(max_workers=2) as executor:
+        background = executor.submit(traffic.collect_traffic)
+        try:
+            assert started.wait(2)
+            assert executor.submit(traffic.request_traffic_refresh).result(timeout=1) == "coalesced"
+        finally:
+            release.set()
+        assert background.result(timeout=2) is True
+        assert traffic.request_traffic_refresh() == "rate_limited"
+    collect.assert_called_once_with()
+
+
+def test_failed_manual_refresh_has_a_cooldown_and_can_retry_after_it():
+    clock = Mock(return_value=10.0)
+    with patch.object(traffic, "_last_collection_finished_at", None), \
+         patch.object(traffic, "time", SimpleNamespace(monotonic=clock)), \
+         patch.object(traffic, "_collect_traffic", side_effect=[False, True]) as collect:
+        assert traffic.request_traffic_refresh() == "unavailable"
+        assert traffic.request_traffic_refresh() == "rate_limited"
+        clock.return_value += traffic.SAMPLE_INTERVAL_SECONDS
+        assert traffic.request_traffic_refresh() == "collected"
+    assert collect.call_count == 2
+
+
+def test_expiration_observation_rejects_stale_or_other_store_samples(tmp_path):
+    clock = Mock(return_value=25.0)
+    original_path = tmp_path / "traffic.json"
+    index = ExpirationConnections.from_rows([
+        {"id": "connection", "chains": ["node-manager-out:expired"]},
+    ], traffic.USER_OUTBOUND_PREFIX)
+    with patch.object(traffic, "_expiration_observation", (original_path, 20.0, 6.0, index)), \
+         patch.object(traffic, "TRAFFIC_PATH", original_path), \
+         patch.object(traffic, "time", SimpleNamespace(monotonic=clock)):
+        assert traffic.get_expiration_connections() is index
+        with patch.object(traffic, "TRAFFIC_PATH", tmp_path / "other.json"):
+            assert traffic.get_expiration_connections() is None
+        clock.return_value = 27.0
+        assert traffic.get_expiration_connections() is None
+
+
+def test_native_counter_failure_does_not_prevent_expiration_observation():
+    snapshot = {"connections": [{"id": "connection", "metadata": {"user": "legacy-login"}}]}
+    with patch.object(traffic, "_expiration_observation", None), \
+         patch.object(traffic, "collection_health", {}), \
+         patch.object(traffic, "connection_details", {}), \
+         patch("singbox.runtime_client.enabled", return_value=True), \
+         patch("singbox.runtime_client.RuntimeClient.counters", side_effect=OSError), \
+         patch.object(traffic, "_claim_connection_sample", return_value=True), \
+         patch.object(traffic.singbox_api, "get_connections", return_value=snapshot):
+        assert traffic.collect_traffic() is False
+        assert traffic.get_expiration_connections().matching(set(), {"legacy-login"}) == {"connection"}
+
+
 class ConnectionObservationTests(unittest.TestCase):
     setUp = fixtures.ManagerReadSummaryTests.setUp
     tearDown = fixtures.ManagerReadSummaryTests.tearDown
@@ -92,6 +156,8 @@ class ConnectionObservationTests(unittest.TestCase):
 
     def test_corrupt_split_snapshot_does_not_block_native_accounting_or_quota(self):
         store = self.store(upload=7, download=13)
+        store["connectionStorage"] = "separate"
+        store["connections"] = {}
         store["connectionsCollectedAt"] = store["collectedAt"]
         store["runtimeCounters"] = {"instanceId": "core", "rows": {}, "retiredInstances": []}
         snapshot = {"instanceId": "core", "users": [
@@ -99,8 +165,9 @@ class ConnectionObservationTests(unittest.TestCase):
         ]}
         connection = {"id": "fresh", "chains": ["node-manager-out:alice"]}
         with patch.object(traffic, "SPLIT_CONNECTION_STORE", True):
-            traffic._write_store(store)
-            traffic._connection_store_path().write_bytes(b"\xff")
+            traffic._write_json_atomic(traffic.TRAFFIC_PATH, store)
+            old_sidecar = traffic._connection_store_path()
+            old_sidecar.write_bytes(b"\xff")
             assert traffic.get_proxy_connection_count_snapshot()["connections"] is None
             assert traffic._read_store()["users"]["alice"]["upload"] == 7
             with patch("singbox.runtime_client.enabled", return_value=True), \
@@ -124,6 +191,7 @@ class ConnectionObservationTests(unittest.TestCase):
         assert written["users"]["alice"]["upload"] == 15
         assert written["users"]["alice"]["download"] == 16
         assert written["connections"]["fresh"]["online"] is False
+        assert old_sidecar.read_bytes() == b"\xff"
         assert traffic.get_proxy_connection_count_snapshot()["connections"] == 0
 
     def test_pending_enforcement_does_not_hide_a_fresh_observation(self):

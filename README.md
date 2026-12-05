@@ -73,6 +73,9 @@ systemd drop-in 设置为 `false`，然后执行 `systemctl daemon-reload` 和�
 连接查询暂不拒绝已过期用户；不会修改保存的到期日期，也不会自动恢复已归档
 的用户或移除已有拒绝规则。流量与设备限制仍正常执行。
 
+定时到期任务继续发布拒绝规则来阻挡新连接。断开存量连接时复用流量采集器的内存
+连接索引。没有新鲜快照时仍提交封禁，既有连接在后续取得新鲜快照后重试断开。
+
 重新开启前必须核对用户到期日期并备份 `/etc/sing-box/config.json`、
 `/var/lib/node-manager/users.json`、`/var/lib/node-manager/traffic.json` 和应用配置。
 到期超过恢复窗口的用户会在重新开启后自动归档。代码备份不能替代运行数据备份。

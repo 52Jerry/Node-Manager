@@ -186,7 +186,7 @@ def apply_users(request: ReplicationRequest):
     digest = hashlib.sha256(json.dumps(request.model_dump(mode="json"), sort_keys=True,
                                       separators=(",", ":")).encode()).hexdigest()
     with traffic.collection_lock:
-        store = traffic.get_traffic_store_snapshot()
+        store = traffic.get_traffic_store_snapshot(include_connections=False)
         original_store = copy.deepcopy(store)
         store_existed = traffic.TRAFFIC_PATH.exists()
         removed = set()
@@ -330,10 +330,10 @@ def apply_users(request: ReplicationRequest):
                 from singbox.runtime_client import enabled as runtime_enabled
                 if runtime_enabled():
                     import runtime_publication
-                    runtime_publication.stage_related(traffic.TRAFFIC_PATH, store)
+                    runtime_publication.stage_related(traffic.TRAFFIC_PATH, traffic.traffic_ledger_payload(store))
                 else:
                     with traffic.traffic_lock:
-                        traffic._write_store(store)
+                        traffic._write_store(store, persist_connections=False)
             return len(desired)
 
         try:
@@ -346,7 +346,7 @@ def apply_users(request: ReplicationRequest):
         except Exception:
             with traffic.traffic_lock:
                 if store_existed:
-                    traffic._write_store(original_store)
+                    traffic._write_store(original_store, persist_connections=False)
                 else:
                     traffic.TRAFFIC_PATH.unlink(missing_ok=True)
             raise

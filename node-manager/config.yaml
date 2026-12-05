@@ -28,7 +28,7 @@ monitoring:
   # 大批量节点可调高到 5-10 秒以降低采样开销。
   traffic_sample_interval_seconds: 2
   # runtime 模式使用原生累计计数计费；连接快照只用于在线明细和策略判断。
-  # 开启后连接表单独写入，避免每 2 秒重写全部连接。
+  # 开启后在线明细保留在内存，累计用量和原生计数基线继续持久化。
   split_connection_store: true
   connection_sample_interval_seconds: 5
   # 只读热点诊断的扫描周期。该任务会读取所有核心的连接快照，

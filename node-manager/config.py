@@ -219,13 +219,14 @@ class Config:
 
 
 def load_config() -> Config:
-    result = Config()
+    result = Config(node=NodeConfig(host=""))
     env_path = os.environ.get("NODE_MANAGER_CONFIG")
     config_path = Path(env_path) if env_path else (
         SYSTEM_CONFIG_PATH if SYSTEM_CONFIG_PATH.exists() else LOCAL_CONFIG_PATH
     )
 
     if not config_path.exists():
+        result.node.host = get_public_ip()
         result.security.token = os.urandom(32).hex()
         return result
 
@@ -357,6 +358,12 @@ def load_config() -> Config:
     result.monitoring.health_check_batch_size = int(
         monitoring.get("health_check_batch_size", 100)
     )
+    if result.monitoring.health_check_fail_threshold < 1:
+        raise ValueError("monitoring.health_check_fail_threshold must be positive")
+    if result.monitoring.health_check_batch_size < 1:
+        raise ValueError("monitoring.health_check_batch_size must be positive")
+    if not 0 < result.monitoring.health_check_tcp_timeout_seconds < float("inf"):
+        raise ValueError("monitoring.health_check_tcp_timeout_seconds must be positive and finite")
     return result
 
 

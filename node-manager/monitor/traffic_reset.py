@@ -20,7 +20,7 @@ def reset_traffic(user_id: str, cycle_start: datetime | None = None) -> dict:
     cycle_key = int(cycle_start.timestamp() * 1000) if cycle_start else None
     with traffic.collection_lock:
         with traffic.traffic_lock:
-            store = traffic._read_store()
+            store = traffic._read_store(include_connections=False)
             user = store["users"].setdefault(user_id, {})
             if cycle_key is not None and int(user.get("lastTrafficCycleStart", -1)) >= cycle_key:
                 return {"success": True, "userId": user_id, "trafficReset": False}
@@ -34,5 +34,5 @@ def reset_traffic(user_id: str, cycle_start: datetime | None = None) -> dict:
                 user["lastManualTrafficResetAt"] = 0
             else:
                 user["lastManualTrafficResetAt"] = int(datetime.now(timezone.utc).timestamp() * 1000000)
-            traffic._write_store(store)
+            traffic._write_store(store, persist_connections=False)
     return {"success": True, "userId": user_id, "trafficReset": True}

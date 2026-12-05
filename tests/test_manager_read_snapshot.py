@@ -30,6 +30,8 @@ class ManagerReadSummaryTests(unittest.TestCase):
         self.addCleanup(projection_patch.stop)
 
     def tearDown(self):
+        traffic._online_snapshot = None
+        traffic._native_observation = None
         traffic._reset_read_summary_cache()
         traffic.collection_health.pop(str(self.path), None)
         traffic.connection_details.pop(str(self.path), None)
@@ -99,26 +101,36 @@ class ManagerReadSummaryTests(unittest.TestCase):
         self.assertEqual(result["total"], 20)
         self.assertIsNone(result["onlineConnections"])
 
-    def test_runtime_split_store_moves_connections_out_of_the_ledger(self):
+    def test_runtime_split_store_keeps_connections_only_in_memory(self):
         store = self.store(connections=3)
         store["connectionsCollectedAt"] = store["collectedAt"]
         store["runtimeCounters"] = {"rows": {}}
-        with patch.object(traffic, "SPLIT_CONNECTION_STORE", True):
+        with patch.object(traffic, "SPLIT_CONNECTION_STORE", True), \
+             patch.object(traffic, "_write_json_atomic", wraps=traffic._write_json_atomic) as write:
             traffic._write_store(store)
 
         ledger = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(ledger["connectionStorage"], "separate")
+        self.assertEqual(ledger["connectionStorage"], "memory")
         self.assertEqual(ledger["connections"], {})
-        self.assertEqual(ledger["connectionCount"], 3)
-        connections_path = traffic._connection_store_path()
-        connection_store = json.loads(connections_path.read_text(encoding="utf-8"))
-        self.assertEqual(len(connection_store["connections"]), 3)
+        self.assertIsNone(ledger["connectionsCollectedAt"])
+        self.assertNotIn("connectionCount", ledger)
+        write.assert_called_once_with(self.path, ledger)
+        self.assertFalse(traffic._connection_store_path().exists())
 
         merged = traffic._read_store()
         self.assertEqual(len(merged["connections"]), 3)
         self.assertEqual(merged["connectionsCollectedAt"], store["connectionsCollectedAt"])
+        self.assertEqual(traffic.traffic_ledger_payload(merged), ledger)
+        merged["connections"].clear()
+        self.assertEqual(len(traffic._read_store()["connections"]), 3)
         self.assertEqual(traffic._read_store(include_connections=False)["connections"], {})
         self.assertTrue(traffic.get_traffic_totals(refresh=False)["available"])
+
+        traffic.stop_traffic_collector()
+        self.assertIsNone(traffic.get_proxy_connection_count_snapshot()["connections"])
+        user = traffic.get_user_traffic("alice", policy={})
+        self.assertIsNone(user["onlineConnections"])
+        self.assertEqual(user["total"], 20)
 
     def test_disabling_split_restores_inline_connections(self):
         store = self.store(connections=3)
@@ -126,9 +138,6 @@ class ManagerReadSummaryTests(unittest.TestCase):
         store["runtimeCounters"] = {"rows": {}}
         with patch.object(traffic, "SPLIT_CONNECTION_STORE", True):
             traffic._write_store(store)
-        snapshot_path = traffic._connection_store_path()
-        old_snapshot = snapshot_path.read_bytes()
-
         with patch.object(traffic, "SPLIT_CONNECTION_STORE", False):
             combined = traffic._read_store()
             combined["connections"] = {"new": {"userId": "alice", "upload": 9}}
@@ -138,7 +147,7 @@ class ManagerReadSummaryTests(unittest.TestCase):
         self.assertNotIn("connectionStorage", ledger)
         self.assertNotIn("connectionCount", ledger)
         self.assertEqual(ledger["connections"], combined["connections"])
-        self.assertEqual(snapshot_path.read_bytes(), old_snapshot)
+        self.assertFalse(traffic._connection_store_path().exists())
         traffic._reset_read_summary_cache()
         self.assertEqual(traffic._read_store()["connections"], combined["connections"])
         self.assertEqual(traffic.get_proxy_connection_count_snapshot()["connections"], 1)
@@ -165,8 +174,23 @@ class ManagerReadSummaryTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     traffic._write_store(update)
 
-        self.assertIsNone(traffic.get_proxy_connection_count_snapshot()["connections"])
+        observation = traffic.get_proxy_connection_count_snapshot()
+        self.assertEqual(observation["connections"], 2)
+        self.assertEqual(observation["collectedAt"], store["connectionsCollectedAt"])
         self.assertEqual(traffic._read_store()["users"]["alice"]["upload"], 7)
+
+    def test_in_memory_accounting_clock_does_not_apply_after_external_ledger_replacement(self):
+        original = self.store()
+        self.write_external(original)
+        observed_at = (datetime.now(timezone.utc) + timedelta(milliseconds=1)).isoformat()
+        version = traffic._file_version(self.path)
+        with patch.object(traffic, "_native_observation", (version, observed_at)):
+            self.assertEqual(traffic.get_traffic_totals(refresh=False)["collectedAt"], observed_at)
+            self.assertEqual(traffic.get_user_traffic("alice", policy={})["collectedAt"], observed_at)
+            updated = self.store(upload=9)
+            self.write_external(updated)
+            self.assertEqual(traffic.get_traffic_totals(refresh=False)["collectedAt"], updated["collectedAt"])
+            self.assertEqual(traffic.get_user_traffic("alice", policy={})["collectedAt"], updated["collectedAt"])
 
     def test_native_only_write_does_not_migrate_an_inline_snapshot(self):
         store = self.store()
@@ -210,7 +234,7 @@ class ManagerReadSummaryTests(unittest.TestCase):
         self.assertEqual(written["connectionsCollectedAt"], old)
         self.assertEqual(len(written["connections"]), 2)
 
-    def test_due_connection_sample_updates_the_separate_snapshot(self):
+    def test_due_connection_sample_updates_the_in_memory_snapshot(self):
         store = self.store(connections=2)
         old = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
         store["connectionsCollectedAt"] = old
@@ -248,7 +272,7 @@ class ManagerReadSummaryTests(unittest.TestCase):
         self.assertEqual(list(written["connections"]), ["new-connection"])
         self.assertNotEqual(written["connectionsCollectedAt"], old)
 
-    def test_native_retirement_persist_can_skip_connection_snapshot(self):
+    def test_native_retirement_persists_only_the_ledger(self):
         store = {"users": {}, "connections": {}}
         snapshot = {"instanceId": "instance", "users": []}
 
@@ -263,9 +287,7 @@ class ManagerReadSummaryTests(unittest.TestCase):
              patch("runtime_history.owners", return_value={}), \
              patch("runtime_history.usage", return_value={}), \
              patch.object(traffic, "_write_store") as write:
-            traffic._apply_native_counters(
-                store, snapshot, {}, persist_connections=False
-            )
+            traffic._apply_native_counters(store, snapshot, {})
 
         write.assert_called_once_with(store, persist_connections=False)
 
@@ -316,12 +338,12 @@ class ManagerReadSummaryTests(unittest.TestCase):
         original_read = traffic._read_store
         replaced = False
 
-        def replace_after_decode():
+        def replace_after_decode(*, include_connections):
             nonlocal replaced
             # On Windows a plain file handle cannot be atomically replaced
             # while open. Inject after the decoded reader closes its handle,
             # before the summary cache's post-read version check.
-            result = original_read()
+            result = original_read(include_connections=include_connections)
             if not replaced:
                 replaced = True
                 self.write_external(second)

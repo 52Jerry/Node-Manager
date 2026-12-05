@@ -327,9 +327,113 @@ class RuntimePublicationTests(unittest.TestCase):
         with patch.object(traffic.singbox_api, "get_connections", return_value={"connections": []}):
             self.assertTrue(traffic.collect_traffic())
         self.assertEqual(traffic._read_store()["users"]["customer"]["upload"], 35)
+    @patch.object(traffic, "SPLIT_CONNECTION_STORE", True)
     def test_counter_capture_survives_missing_clash_snapshot(self):
         self.create()
         self.fake.native = [{"inbound": "socks", "user": "customer", "upload": 7, "download": 9}]
-        with patch.object(traffic.singbox_api, "get_connections", return_value=None):
+        with patch.object(traffic.singbox_api, "get_connections", return_value=None) as get_connections, \
+             patch.object(traffic, "_last_connection_sample_monotonic", None), \
+             patch.object(traffic, "CONNECTION_SAMPLE_INTERVAL_SECONDS", 60):
             self.assertFalse(traffic.collect_traffic())
-        self.assertEqual(traffic._read_store()["users"]["customer"]["upload"], 7)
+            self.assertEqual(traffic._read_store()["users"]["customer"]["upload"], 7)
+            self.fake.native[0]["upload"] = 10
+            self.assertTrue(traffic.collect_traffic())
+            self.assertEqual(traffic._read_store()["users"]["customer"]["upload"], 10)
+        get_connections.assert_called_once_with()
+        self.assertIsNone(traffic.get_proxy_connection_count_snapshot()["connections"])
+
+    @patch.object(traffic, "SPLIT_CONNECTION_STORE", True)
+    def test_agent_restart_and_usage_reset_preserve_native_counter_deltas(self):
+        self.create()
+        traffic.stop_traffic_collector()
+        self.addCleanup(traffic.stop_traffic_collector)
+        self.fake.native = [{"inbound": "socks", "user": "customer", "upload": 100, "download": 50}]
+        snapshot = {"connections": [{"id": "open", "chains": ["node-manager-out:customer"],
+                                     "upload": 1000, "download": 500}]}
+        with patch.object(traffic.singbox_api, "get_connections", return_value=snapshot):
+            with patch.object(traffic, "_claim_connection_sample", return_value=True):
+                self.assertTrue(traffic.collect_traffic())
+                self.assertTrue(traffic.collect_traffic())
+            ledger_bytes = traffic.TRAFFIC_PATH.read_bytes()
+            ledger = json.loads(ledger_bytes)
+            self.assertEqual(ledger["connections"], {})
+            self.assertEqual(ledger["runtimeCounters"]["instanceId"], self.fake.instance)
+            online = traffic.get_proxy_connection_count_snapshot()
+            self.assertEqual(online["connections"], 1)
+            expiration_snapshot = traffic.get_expiration_connections()
+            self.assertIsNotNone(expiration_snapshot)
+
+            with patch.object(traffic, "_claim_connection_sample", return_value=False), \
+                 patch.object(traffic, "_write_json_atomic") as write:
+                self.assertTrue(traffic.collect_traffic())
+            write.assert_not_called()
+            self.assertEqual(traffic.TRAFFIC_PATH.read_bytes(), ledger_bytes)
+            self.assertIs(traffic.get_expiration_connections(), expiration_snapshot)
+            usage = traffic.get_user_traffic("customer")
+            self.assertGreater(usage["collectedAt"], ledger["collectedAt"])
+            self.assertEqual(usage["total"], 150)
+            self.assertEqual(traffic.get_proxy_connection_count_snapshot()["collectedAt"], online["collectedAt"])
+            self.assertEqual(usage["connectionsCollectedAt"], online["collectedAt"])
+            projected = traffic.get_user_traffic_store_snapshot(["customer"])
+            self.assertEqual(projected["collectedAt"], usage["collectedAt"])
+            self.assertEqual(projected["connectionsCollectedAt"], online["collectedAt"])
+            traffic._reset_read_summary_cache()
+            self.assertEqual(traffic.get_traffic_totals(refresh=False)["collectedAt"],
+                             usage["collectedAt"])
+
+            self.fake.native[0].update(upload=120, download=70)
+            with patch.object(traffic, "_claim_connection_sample", return_value=False), \
+                 patch.object(traffic, "_write_json_atomic", side_effect=OSError("ledger write failed")) as write:
+                self.assertFalse(traffic.collect_traffic())
+            write.assert_called_once()
+            self.assertEqual(traffic.TRAFFIC_PATH.read_bytes(), ledger_bytes)
+            traffic.stop_traffic_collector()
+            self.assertEqual(traffic.get_traffic_totals(refresh=False)["collectedAt"], ledger["collectedAt"])
+            self.assertIsNone(traffic.get_proxy_connection_count_snapshot()["connections"])
+            self.assertTrue(traffic.collect_traffic())
+            self.assertEqual(traffic.get_user_traffic("customer")["total"], 190)
+            self.assertEqual(traffic.get_proxy_connection_count_snapshot()["connections"], 1)
+
+            traffic.reset_user_traffic("customer")
+            self.assertEqual(traffic.get_proxy_connection_count_snapshot()["connections"], 1)
+            traffic.stop_traffic_collector()
+            self.fake.native[0].update(upload=125, download=79)
+            self.assertTrue(traffic.collect_traffic())
+            usage = traffic.get_user_traffic("customer")
+            self.assertEqual((usage["upload"], usage["download"]), (5, 9))
+
+    @patch.object(traffic, "SPLIT_CONNECTION_STORE", True)
+    def test_quota_policy_change_persists_without_new_traffic(self):
+        self.create()
+        self.fake.native = [{"inbound": "socks", "user": "customer", "upload": 100, "download": 50}]
+        snapshot = {"connections": [{"id": "open", "chains": ["node-manager-out:customer"]}]}
+        with patch.object(traffic, "_claim_connection_sample", return_value=True), \
+             patch.object(traffic.singbox_api, "get_connections", return_value=snapshot):
+            traffic._sample_traffic()
+            manager.update_user_policy("customer", {"trafficLimitBytes": 120})
+            desired, closed, _ = traffic._sample_traffic()
+        self.assertTrue(desired["customer"]["trafficBlocked"])
+        self.assertEqual(closed, {"open"})
+        usage = json.loads(traffic.TRAFFIC_PATH.read_bytes())["users"]["customer"]
+        self.assertEqual((usage["upload"], usage["download"]), (100, 50))
+        self.assertEqual(usage["status"], "traffic_limited")
+
+    @patch.object(traffic, "SPLIT_CONNECTION_STORE", True)
+    def test_agent_restart_retains_previously_admitted_connection_under_limit(self):
+        self.create()
+        manager.update_user_policy("customer", {"maxConnections": 1})
+        traffic.stop_traffic_collector()
+        self.addCleanup(traffic.stop_traffic_collector)
+        admitted = {"id": "admitted", "chains": ["node-manager-out:customer"],
+                    "start": "2026-01-01T00:00:02Z"}
+        earlier = {**admitted, "id": "earlier", "start": "2026-01-01T00:00:01Z"}
+        with patch.object(traffic.singbox_api, "get_connections",
+                          side_effect=[{"connections": [admitted]}, {"connections": [earlier, admitted]}]), \
+             patch.object(traffic.singbox_api, "close_connection", return_value=True) as close:
+            self.assertTrue(traffic.collect_traffic())
+            ledger = json.loads(traffic.TRAFFIC_PATH.read_text(encoding="utf-8"))
+            self.assertEqual(ledger["connections"], {})
+            self.assertEqual(ledger["users"]["customer"]["admittedConnectionIds"], ["admitted"])
+            traffic.stop_traffic_collector()
+            self.assertTrue(traffic.collect_traffic())
+        close.assert_called_once_with("earlier")

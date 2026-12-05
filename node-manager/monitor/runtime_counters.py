@@ -12,8 +12,10 @@ def counter_key(row: dict) -> str:
         parts.append(row["id"])
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
-def apply_counters(store: dict, snapshot: dict, auth_map: dict, historical_aliases: dict) -> None:
-    state = store.get("runtimeCounters")
+def apply_counters(store: dict, snapshot: dict, auth_map: dict, historical_aliases: dict) -> bool:
+    """Apply a complete native sample and report changes to the durable ledger."""
+    previous_state = store.get("runtimeCounters")
+    state = previous_state
     instance = snapshot["instanceId"]
     version = snapshot.get("counterVersion", 1)
     migrate = state is None and bool(store.get("collectedAt") or any(
@@ -37,6 +39,7 @@ def apply_counters(store: dict, snapshot: dict, auth_map: dict, historical_alias
         state["retiredInstances"] = []
     pending = dict(state.get("retirementPending", {}))
     seen = set()
+    usage_changed = False
     for row in snapshot["users"]:
         key = counter_key(row)
         if key in seen:
@@ -68,12 +71,16 @@ def apply_counters(store: dict, snapshot: dict, auth_map: dict, historical_alias
         if not user_id:
             # Baseline unmanaged credentials but never attribute them by outbound naming.
             continue
-        user = store["users"].setdefault(user_id, {"upload": 0, "download": 0})
-        total_upload = int(user.get("upload") or 0) + upload - old_upload
-        total_download = int(user.get("download") or 0) + download - old_download
+        user = store["users"].setdefault(user_id, {})
+        recorded_upload, recorded_download = user.get("upload"), user.get("download")
+        total_upload = int(recorded_upload or 0) + upload - old_upload
+        total_download = int(recorded_download or 0) + download - old_download
         if max(total_upload, total_download) > MAX_BYTES:
             raise ValueError("runtime_counter_overflow")
-        user.update(upload=total_upload, download=total_download)
+        if (type(recorded_upload) is not int or type(recorded_download) is not int
+                or (recorded_upload, recorded_download) != (total_upload, total_download)):
+            user.update(upload=total_upload, download=total_download)
+            usage_changed = True
     # Previously seen credentials must remain in a process-lifetime snapshot,
     # including removed users. A partial response must not erase a baseline.
     if not set(state["rows"]).issubset(seen):
@@ -82,6 +89,7 @@ def apply_counters(store: dict, snapshot: dict, auth_map: dict, historical_alias
         state["counterVersion"] = 2
         state["retirementPending"] = pending
     store["runtimeCounters"] = state
+    return usage_changed or state != previous_state
 
 
 def finalize_retirements(store: dict, snapshot: dict, client, persist) -> dict:

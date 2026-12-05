@@ -391,11 +391,11 @@ def apply_users(source_node: str, observed_at: str, updates: list[dict[str, Any]
     from monitor import traffic
     with traffic.collection_lock:
         with traffic.traffic_lock:
-            store = traffic._read_store()
+            store = traffic._read_store(include_connections=False)
             staged, desired = apply_observation(store, _rows(), str(config.node.id),
                                                  source_node, observed_at, updates)
             if staged != store:
-                traffic._write_store(staged)
+                traffic._write_store(staged, persist_connections=False)
             # Persist proof before routing; a routing failure can be retried,
             # and the next collector pass retains the reviewed quota block.
             traffic.sync_user_enforcements(desired)

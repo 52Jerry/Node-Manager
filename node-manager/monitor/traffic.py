@@ -8,9 +8,10 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NamedTuple
 import runtime_metrics
 
 from singbox.manager import (
@@ -26,6 +27,7 @@ from monitor.shared_quota import peer_used_bytes, clear_for_reset, native_accoun
 from monitor.source_identity import normalize_ip, source_ip_diagnostics
 from monitor.telemetry import connection_summary, sample_state
 from monitor.enforcement_wait import PendingEnforcement
+from monitor.expiration_observation import ExpirationConnections
 
 
 logger = logging.getLogger(__name__)
@@ -48,10 +50,25 @@ collection_health: dict[str, dict[str, Any]] = {}
 connection_details: dict[str, dict[str, dict[str, Any]]] = {}
 _enforcement_wait = PendingEnforcement()
 _last_connection_sample_monotonic: float | None = None
+_last_collection_finished_at: float | None = None
+_expiration_observation: tuple[Path, float, float, ExpirationConnections] | None = None
+_native_observation: tuple[tuple, str] | None = None
+_DETACHED_CONNECTION_STORAGE = ("separate", "memory")
+
+
+class _OnlineSnapshot(NamedTuple):
+    path: Path
+    key: str
+    collected_at: str
+    connections: dict[str, Any]
+    count: int
+
+
+_online_snapshot: _OnlineSnapshot | None = None
 
 # Dashboard reads share one projection of the last durable file version.
 # Mutable accounting transactions continue to use _read_store() under their
-# existing locks; no connection graph is retained by this cache.
+# existing locks; connection rows are held only by the online snapshot.
 _read_summary_lock = threading.Lock()
 _read_summary_key: tuple | None = None
 _read_summary: dict[str, Any] | None = None
@@ -74,12 +91,17 @@ def _file_version(path: Path) -> tuple:
 
 
 def _store_version() -> tuple:
-    snapshot_path = _connection_store_path()
-    try:
-        snapshot_version = _file_version(snapshot_path)
-    except OSError:
-        snapshot_version = (str(snapshot_path.absolute()), None)
-    return _file_version(Path(TRAFFIC_PATH)), snapshot_version
+    snapshot = _online_snapshot
+    key = snapshot.key if snapshot is not None and snapshot.path == TRAFFIC_PATH else None
+    return _file_version(Path(TRAFFIC_PATH)), key
+
+
+def _matching_online_snapshot(store: dict[str, Any]) -> _OnlineSnapshot | None:
+    snapshot = _online_snapshot
+    if (store.get("connectionStorage") == "memory" and snapshot is not None
+            and snapshot.path == TRAFFIC_PATH and snapshot.key == store.get("connectionSnapshotId")):
+        return snapshot
+    return None
 
 
 def _matches_file_version(version: tuple, committed: os.stat_result) -> bool:
@@ -101,13 +123,20 @@ def _summarize_store(store: dict[str, Any]) -> dict[str, Any]:
                     type(item[field]) is not int or not 0 <= item[field] <= 2**63 - 1
                     for field in ("upload", "download") if field in item):
                 raise OSError("traffic_store_invalid_counters")
+    snapshot = _matching_online_snapshot(store)
+    detached = store.get("connectionStorage") in _DETACHED_CONNECTION_STORAGE
+    connection_count = snapshot.count if snapshot else 0 if detached else sum(
+        1 for item in connections.values() if item.get("online", True)
+    )
+    connection_time = (snapshot.collected_at if snapshot else None) if detached else (
+        store.get("connectionsCollectedAt", store.get("collectedAt"))
+    )
     return {
         "upload": sum(int(item.get("upload") or 0) for item in users.values()),
         "download": sum(int(item.get("download") or 0) for item in users.values()),
-        "connections": sum(1 for item in connections.values() if item.get("online", True)),
+        "connections": connection_count,
         "collectedAt": store.get("collectedAt"),
-        "connectionsCollectedAt": store.get("connectionsCollectedAt", store.get("collectedAt")),
-        "splitConnections": store.get("connectionStorage") == "separate",
+        "connectionsCollectedAt": connection_time,
         "runtime": bool(store.get("runtimeCounters")),
         # Only IDs are needed to exclude hot users from archived totals.
         "userIds": tuple(users) if store.get("runtimeCounters") else (),
@@ -126,13 +155,22 @@ def _reset_read_summary_cache() -> None:
         _read_summary = None
 
 
+def _accounting_collected_at(ledger_version: tuple, persisted_at: str | None) -> str | None:
+    observation = _native_observation
+    if observation is not None and observation[0] == ledger_version:
+        return observation[1]
+    return persisted_at
+
+
 def _copy_read_summary(
     summary: dict[str, Any],
+    ledger_version: tuple,
     include_users: bool,
     user_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     result = {key: copy.deepcopy(value) for key, value in summary.items()
               if key != "users"}
+    result["collectedAt"] = _accounting_collected_at(ledger_version, result["collectedAt"])
     if include_users:
         users = summary.get("users", {})
         if user_ids is not None:
@@ -155,9 +193,9 @@ def _get_read_summary(
         for _ in range(3):
             version = _store_version()
             if version == _read_summary_key and _read_summary is not None:
-                return _copy_read_summary(_read_summary, include_users, user_ids)
+                return _copy_read_summary(_read_summary, version[0], include_users, user_ids)
             try:
-                store = _read_store()
+                store = _read_store(include_connections=False)
                 summary = _summarize_store(store)
             except Exception:
                 _read_summary_key = None
@@ -165,7 +203,7 @@ def _get_read_summary(
                 raise
             if version == _store_version():
                 _read_summary_key, _read_summary = version, summary
-                return _copy_read_summary(summary, include_users, user_ids)
+                return _copy_read_summary(summary, version[0], include_users, user_ids)
         # Do not associate an old sample with a newer on-disk version.
         _read_summary_key = None
         _read_summary = None
@@ -175,9 +213,6 @@ def _get_read_summary(
 def _publish_read_summary(
     store: dict[str, Any],
     committed: os.stat_result,
-    *,
-    connection_commit: os.stat_result | None = None,
-    retain_connections: bool = False,
 ) -> None:
     global _read_summary_key, _read_summary
     # Cache maintenance must never make an accounting write fail or wait for a
@@ -188,17 +223,7 @@ def _publish_read_summary(
         version = _store_version()
         if not _matches_file_version(version[0], committed):
             return
-        if connection_commit is not None and not _matches_file_version(version[1], connection_commit):
-            return
-        if retain_connections:
-            if (_read_summary is None or _read_summary_key is None
-                    or not _read_summary["splitConnections"]
-                    or _read_summary_key[1] != version[1]
-                    or _read_summary["connectionsCollectedAt"] != store.get("connectionsCollectedAt")):
-                return
         summary = _summarize_store(store)
-        if retain_connections:
-            summary["connections"] = _read_summary["connections"]
         _read_summary_key, _read_summary = version, summary
     except (OSError, ValueError, TypeError, KeyError):
         _read_summary_key = None
@@ -263,6 +288,7 @@ def get_user_traffic_store_snapshot(
         "users": users,
         "connections": {},
         "collectedAt": summary.get("collectedAt"),
+        "connectionsCollectedAt": summary.get("connectionsCollectedAt"),
         "runtimeCounters": {"cached": True} if summary.get("runtime") else None,
         "nodeCumulativeCounters": summary.get("nodeCumulativeCounters"),
     }
@@ -302,7 +328,7 @@ def _validate_store_sections(data: dict[str, Any], reason: str) -> None:
                 raise OSError(f"{reason}_counters")
 
 
-def _read_connection_store(expected_at: str | None) -> dict[str, Any] | None:
+def _read_legacy_connection_store(expected_at: str | None) -> dict[str, Any] | None:
     if not isinstance(expected_at, str) or not expected_at:
         return None
     try:
@@ -323,15 +349,12 @@ def _read_store(include_connections: bool = True) -> dict[str, Any]:
     _validate_store_sections(data, "traffic_store_invalid")
     data.setdefault("connections", {})
     data.setdefault("collectedAt", None)
-    if data.get("connectionStorage") == "separate":
-        if include_connections:
-            connections = _read_connection_store(data.get("connectionsCollectedAt"))
-            data["connections"] = connections if connections is not None else {}
-            if connections is None:
-                data["connectionsCollectedAt"] = None
-                data["connectionCount"] = 0
-        else:
-            data["connections"] = {}
+    if data.get("connectionStorage") in _DETACHED_CONNECTION_STORAGE:
+        snapshot = _matching_online_snapshot(data)
+        data["connections"] = copy.deepcopy(snapshot.connections) if include_connections and snapshot else {}
+        if data.get("connectionStorage") == "separate":
+            data["_previousConnectionSample"] = data.get("connectionsCollectedAt")
+        data["connectionsCollectedAt"] = snapshot.collected_at if snapshot else None
     return data
 
 
@@ -356,38 +379,58 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> os.stat_result:
         temp_path.unlink(missing_ok=True)
 
 
+def traffic_ledger_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Project a mutable store to the durable ledger, including for the runtime journal."""
+    ledger = {key: value for key, value in data.items() if key != "_previousConnectionSample"}
+    storage = data.get("connectionStorage")
+    if storage in _DETACHED_CONNECTION_STORAGE:
+        ledger["connections"] = {}
+        ledger["connectionsCollectedAt"] = (
+            data.get("_previousConnectionSample", data.get("connectionsCollectedAt"))
+            if storage == "separate" else None
+        )
+    return ledger
+
+
 @runtime_metrics.timed("traffic_persistence")
 def _write_store(
     data: dict[str, Any],
     *,
     persist_connections: bool = True,
 ) -> None:
-    split = (SPLIT_CONNECTION_STORE and bool(data.get("runtimeCounters"))
-             and (persist_connections or data.get("connectionStorage") == "separate"))
-    ledger = {key: value for key, value in data.items()
-              if key not in ("connectionStorage", "connectionCount")}
-    connection_commit = None
-    if split:
-        ledger["connectionStorage"] = "separate"
-        ledger["connections"] = {}
-        if persist_connections:
+    global _online_snapshot, _native_observation
+    memory_sample = persist_connections and SPLIT_CONNECTION_STORE and bool(data.get("runtimeCounters"))
+    ledger = traffic_ledger_payload(data)
+    next_snapshot = None
+    if memory_sample:
+        ledger.update(connectionStorage="memory", connections={}, connectionsCollectedAt=None)
+        ledger.pop("connectionCount", None)
+        ledger.pop("connectionSnapshotId", None)
+        collected_at = data.get("connectionsCollectedAt", data.get("collectedAt"))
+        if collected_at is not None:
             connections = data.get("connections", {})
-            collected_at = data.get("connectionsCollectedAt", data.get("collectedAt"))
-            ledger["connectionsCollectedAt"] = collected_at
-            ledger["connectionCount"] = sum(
-                1 for item in connections.values() if item.get("online", True)
+            _validate_store_sections({"users": {}, "connections": connections}, "traffic_connections_invalid")
+            key = uuid.uuid4().hex
+            next_snapshot = _OnlineSnapshot(
+                TRAFFIC_PATH, key, collected_at, copy.deepcopy(connections),
+                sum(1 for item in connections.values() if item.get("online", True)),
             )
-            connection_commit = _write_json_atomic(_connection_store_path(), {
-                "version": 1,
-                "collectedAt": collected_at,
-                "connections": connections,
-            })
-        else:
-            ledger["connectionCount"] = data.get("connectionCount", 0)
+            ledger["connectionSnapshotId"] = key
+    elif persist_connections and ledger.get("connectionStorage") in _DETACHED_CONNECTION_STORAGE:
+        # Turning off split storage takes effect with the next complete sample.
+        ledger.pop("connectionStorage")
+        ledger.pop("connectionCount", None)
+        ledger.pop("connectionSnapshotId", None)
+        ledger["connections"] = data["connections"]
+        ledger["connectionsCollectedAt"] = data["connectionsCollectedAt"]
     committed = _write_json_atomic(TRAFFIC_PATH, ledger)
-    summary_store = {**ledger, "connections": connections} if connection_commit is not None else ledger
-    _publish_read_summary(summary_store, committed, connection_commit=connection_commit,
-                          retain_connections=split and not persist_connections)
+    _native_observation = None
+    if memory_sample:
+        _online_snapshot = next_snapshot
+    elif (ledger.get("connectionStorage") != "memory"
+            and _online_snapshot is not None and _online_snapshot.path == TRAFFIC_PATH):
+        _online_snapshot = None
+    _publish_read_summary(ledger, committed)
 
 
 def _connection_user_id(
@@ -455,6 +498,8 @@ def _enforce_policies(
     connections_by_user: dict[str, list[dict[str, Any]]],
     policies: dict[str, dict[str, int | None]],
     sampled_at: float,
+    *,
+    remember_admissions: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], set[str]]:
     enforcements: dict[str, dict[str, Any]] = {}
     connections_to_close: set[str] = set()
@@ -462,6 +507,7 @@ def _enforce_policies(
     for user_id in set(store["users"]) | set(policies) | set(connections_by_user):
         connections = connections_by_user.get(user_id, [])
         user = store["users"].setdefault(user_id, {})
+        previous_admissions = user.pop("admittedConnectionIds", ())
         policy = policies.get(user_id, {})
         traffic_limit = policy.get("trafficLimitBytes")
         max_source_ips = policy.get("maxSourceIps")
@@ -561,35 +607,42 @@ def _enforce_policies(
         }
         if max_connections:
             candidates = [item for item in connections if str(item["id"]) not in connections_to_close]
+            admitted = set(previous_admissions)
             # Retain admitted sessions before new arrivals to avoid evicting long-lived connections.
             candidates.sort(key=lambda item: (
-                not store.get("connections", {}).get(str(item["id"]), {}).get("online", False),
+                not (item["id"] in admitted
+                     or store["connections"].get(item["id"], {}).get("online", False)),
                 str(item.get("startedAt") or ""), str(item["id"]),
             ))
-            excess = candidates[int(max_connections):]
+            limit = int(max_connections)
+            if remember_admissions and candidates:
+                user["admittedConnectionIds"] = [item["id"] for item in candidates[:limit]]
+            excess = candidates[limit:]
             connections_to_close.update(str(item["id"]) for item in excess)
             if excess and user["status"] == "active":
                 user["status"] = "connection_limited"
     return enforcements, connections_to_close
 
 
-def _apply_native_counters(store, snapshot, auth_map, active_ids=(),
-                           persist_connections=True):
+def _apply_native_counters(store, snapshot, auth_map, active_ids=()) -> bool:
     import runtime_history as history
     import runtime_publication
     from singbox.runtime_client import RuntimeClient
     from .runtime_counters import apply_counters, finalize_retirements
+    had_pending_retirements = bool((store.get("runtimeCounters") or {}).get("retirementPending"))
     snapshot = finalize_retirements(
         store, snapshot, RuntimeClient(),
-        lambda data: _write_store(data, persist_connections=persist_connections),
+        lambda data: _write_store(data, persist_connections=False),
     )
     aliases = runtime_publication.read_aliases()
     aliases.update(history.owners(row["user"] for row in snapshot["users"] if row["user"] not in auth_map))
     user_ids = {auth_map.get(row["user"]) or aliases.get(row["user"]) for row in snapshot["users"]}
     user_ids.update(auth_map.values())
     user_ids.update(active_ids)
-    store["users"].update(history.usage(user_ids - set(store["users"]) - {None}))
-    apply_counters(store, snapshot, auth_map, aliases)
+    restored_usage = history.usage(user_ids - set(store["users"]) - {None})
+    store["users"].update(restored_usage)
+    counters_changed = apply_counters(store, snapshot, auth_map, aliases)
+    return counters_changed or bool(restored_usage) or had_pending_retirements
 
 
 def _archive_inactive_usage(store, active_ids):
@@ -615,28 +668,57 @@ def _claim_connection_sample(runtime_mode: bool) -> bool:
     return False
 
 
+def get_expiration_connections() -> ExpirationConnections | None:
+    observed = _expiration_observation
+    if observed is None:
+        return None
+    path, sampled_at, max_age, index = observed
+    if path != TRAFFIC_PATH or not 0 <= time.monotonic() - sampled_at <= max_age:
+        return None
+    return index
+
+
 @runtime_metrics.timed("collector_sample")
 def _sample_traffic() -> tuple[dict[str, dict[str, Any]], set[str], bool] | None:
+    global _expiration_observation, _native_observation
     from singbox.runtime_client import enabled as runtime_enabled, RuntimeClient
     runtime_mode = runtime_enabled()
-    with runtime_metrics.measure("collector_native"):
-        native_snapshot = RuntimeClient().counters() if runtime_mode else None
     connection_due = _claim_connection_sample(runtime_mode)
     snapshot = None
     if connection_due:
+        sampled_at = time.monotonic()
         with runtime_metrics.measure("collector_connections"):
             snapshot = singbox_api.get_connections()
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("connections"), list):
+            interval = (max(SAMPLE_INTERVAL_SECONDS, CONNECTION_SAMPLE_INTERVAL_SECONDS)
+                        if runtime_mode and SPLIT_CONNECTION_STORE else SAMPLE_INTERVAL_SECONDS)
+            _expiration_observation = (
+                TRAFFIC_PATH, sampled_at, interval * 3,
+                ExpirationConnections.from_rows(snapshot["connections"], USER_OUTBOUND_PREFIX),
+            )
+        else:
+            _expiration_observation = None
+    with runtime_metrics.measure("collector_native"):
+        native_snapshot = RuntimeClient().counters() if runtime_mode else None
     if not connection_due:
         with traffic_lock:
+            ledger_version = _file_version(TRAFFIC_PATH)
             store = _read_store(include_connections=False)
-            if runtime_mode:
-                with runtime_metrics.measure("collector_projection"):
-                    auth_map = get_user_monitoring_snapshot().auth_map
-                _apply_native_counters(
-                    store, native_snapshot, auth_map, persist_connections=False
-                )
-            store["collectedAt"] = _now()
-            _write_store(store, persist_connections=False)
+            with runtime_metrics.measure("collector_projection"):
+                auth_map = get_user_monitoring_snapshot().auth_map
+            changed = _apply_native_counters(store, native_snapshot, auth_map)
+            collected_at = _now()
+            if (changed is False and store.get("connectionStorage") == "memory"
+                    and store.get("collectedAt") and ledger_version[1] is not None):
+                if ledger_version != _file_version(TRAFFIC_PATH):
+                    raise OSError("traffic_store_changed_during_collection")
+                # The validated counters match this durable version. Keep the
+                # accounting clock fresh independently of the connection clock.
+                _native_observation = (ledger_version, collected_at)
+            else:
+                store.setdefault("connectionsCollectedAt", store.get("collectedAt"))
+                store["collectedAt"] = collected_at
+                _write_store(store, persist_connections=False)
         return {}, set(), False
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("connections"), list):
         if native_snapshot is not None:
@@ -647,9 +729,7 @@ def _sample_traffic() -> tuple[dict[str, dict[str, Any]], set[str], bool] | None
                 # Native counters can advance when connection telemetry fails;
                 # that must not give the retained connection list a new time.
                 store.setdefault("connectionsCollectedAt", store.get("collectedAt"))
-                _apply_native_counters(
-                    store, native_snapshot, auth_map, persist_connections=False
-                )
+                _apply_native_counters(store, native_snapshot, auth_map)
                 _archive_inactive_usage(store, set(auth_map.values()))
                 store["collectedAt"] = _now()
                 _write_store(store, persist_connections=False)
@@ -664,7 +744,13 @@ def _sample_traffic() -> tuple[dict[str, dict[str, Any]], set[str], bool] | None
     policies, auth_map = monitoring.policies, monitoring.auth_map
     sampled_at = time.time()
     with traffic_lock:
-        store = _read_store()
+        store = _read_store(include_connections=False)
+        previous_snapshot = _matching_online_snapshot(store)
+        if previous_snapshot is not None:
+            store["connections"] = previous_snapshot.connections
+        elif store.get("connectionStorage") == "separate":
+            # Use the old sidecar only during cutover, to retain earlier admissions.
+            store["connections"] = _read_legacy_connection_store(store.get("_previousConnectionSample")) or {}
         if runtime_mode:
             _apply_native_counters(store, native_snapshot, auth_map, policies)
         elif store.get("runtimeCounters"):
@@ -728,7 +814,8 @@ def _sample_traffic() -> tuple[dict[str, dict[str, Any]], set[str], bool] | None
                 {"id": connection_id, "sourceIp": source_ip, "startedAt": connection.get("start")}
             )
         enforcements, connections_to_close = _enforce_policies(
-            store, connections_by_user, policies, sampled_at
+            store, connections_by_user, policies, sampled_at,
+            remember_admissions=runtime_mode and SPLIT_CONNECTION_STORE,
         )
         # Keep closed-session counters as baselines, but never report them as online.
         for connection_id, connection in active_connections.items():
@@ -799,29 +886,48 @@ def _collect_traffic() -> bool:
     return enforcement_available
 
 
+def _collect_traffic_locked() -> bool:
+    global _last_collection_finished_at
+    try:
+        return _collect_traffic()
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        collection_health[str(TRAFFIC_PATH)] = {"reason": "collection_or_persistence_failed"}
+        connection_details.pop(str(TRAFFIC_PATH), None)
+        logger.exception("traffic collection failed; no new enforcement applied")
+        return False
+    finally:
+        _last_collection_finished_at = time.monotonic()
+
+
 def collect_traffic() -> bool:
     # API requests and the background collector share one connection baseline.
     # Serialize complete samples so an older snapshot cannot overwrite a newer
     # baseline and cause traffic to be counted twice on the next pass.
     with collection_lock:
-        try:
-            return _collect_traffic()
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-            collection_health[str(TRAFFIC_PATH)] = {"reason": "collection_or_persistence_failed"}
-            connection_details.pop(str(TRAFFIC_PATH), None)
-            logger.exception("traffic collection failed; no new enforcement applied")
-            return False
+        return _collect_traffic_locked()
 
 
-def get_traffic_store_snapshot() -> dict[str, Any]:
+def request_traffic_refresh() -> Literal["collected", "unavailable", "coalesced", "rate_limited"]:
+    if not collection_lock.acquire(blocking=False):
+        return "coalesced"
+    try:
+        if (_last_collection_finished_at is not None
+                and time.monotonic() - _last_collection_finished_at < SAMPLE_INTERVAL_SECONDS):
+            return "rate_limited"
+        return "collected" if _collect_traffic_locked() else "unavailable"
+    finally:
+        collection_lock.release()
+
+
+def get_traffic_store_snapshot(*, include_connections: bool = True) -> dict[str, Any]:
     """Read one consistent traffic snapshot for a multi-user API response."""
     with traffic_lock:
-        return _read_store()
+        return _read_store(include_connections=include_connections)
 
 
 def get_user_traffic(
     user_id: str,
-    refresh: bool = True,
+    refresh: bool = False,
     available: bool | None = None,
     policy: dict[str, int | None] | None = None,
     store: dict[str, Any] | None = None,
@@ -829,20 +935,24 @@ def get_user_traffic(
 ) -> dict[str, Any]:
     if refresh:
         available = collect_traffic()
+    collection_reason = None
     if store is None:
         with traffic_lock:
             try:
-                store = _read_store()
+                ledger_version = _file_version(TRAFFIC_PATH) if _native_observation else None
+                store = _read_store(include_connections=include_online)
+                if ledger_version is not None and ledger_version == _file_version(TRAFFIC_PATH):
+                    store["collectedAt"] = _accounting_collected_at(ledger_version, store["collectedAt"])
             except OSError:
                 store = _empty_store()
                 available = False
-                collection_health[str(TRAFFIC_PATH)] = {"reason": "traffic_store_unreadable"}
+                collection_reason = "traffic_store_unreadable"
+    if collection_reason is None:
+        collection_reason = collection_health.get(str(TRAFFIC_PATH), {}).get("reason")
     if available is None:
-        available = (store.get("collectedAt") is not None
-                     and not collection_health.get(str(TRAFFIC_PATH), {}).get("reason"))
+        available = store.get("collectedAt") is not None and not collection_reason
     freshness = sample_state(store.get("collectedAt"), bool(available),
-                             SAMPLE_INTERVAL_SECONDS * 3,
-                             collection_health.get(str(TRAFFIC_PATH), {}).get("reason"))
+                             SAMPLE_INTERVAL_SECONDS * 3, collection_reason)
     connections_collected_at = store.get(
         "connectionsCollectedAt", store.get("collectedAt")
     )
@@ -850,14 +960,12 @@ def get_user_traffic(
         connections_collected_at,
         CONNECTION_SAMPLE_INTERVAL_SECONDS * 3,
     )
-    if not freshness["telemetryAvailable"]:
-        connection_details.pop(str(TRAFFIC_PATH), None)
     user = store["users"].get(user_id)
     if user is None:
         from singbox.runtime_client import enabled
         if enabled() or store.get("runtimeCounters"):
             import runtime_history
-            user = runtime_history.usage([user_id]).get(user_id)
+            user = runtime_history.read_usage(user_id)
         user = user or {}
     policy = get_user_policies().get(user_id, {}) if policy is None else policy
     upload = int(user.get("upload") or 0)
@@ -988,19 +1096,14 @@ def delete_user_traffic(user_id: str) -> None:
                 for connection_id, item in store.get("connections", {}).items()
                 if item.get("userId") != user_id
             }
-            _write_store(store)
+            _write_store(store, persist_connections=store.get("connectionStorage") != "separate")
 
 
 def reset_user_traffic(user_id: str, renewal_key: str | None = None) -> dict[str, Any]:
-    """Reset a user's usage while preserving the connection sampling baseline.
-
-    The active connection counters must remain in the store. Otherwise the
-    next sample treats the full counter as new traffic and adds the pre-renewal
-    usage back to the user.
-    """
+    """Reset usage while retaining native and legacy sampling baselines."""
     with collection_lock:
         with traffic_lock:
-            store = _read_store()
+            store = _read_store(include_connections=False)
             from singbox.runtime_client import enabled
             if (enabled() or store.get("runtimeCounters")) and user_id not in store["users"]:
                 import runtime_history
@@ -1024,7 +1127,7 @@ def reset_user_traffic(user_id: str, renewal_key: str | None = None) -> dict[str
             )
             if renewal_key is not None:
                 user["lastRenewalResetKey"] = renewal_key
-            _write_store(store)
+            _write_store(store, persist_connections=False)
 
     sync_user_enforcements(
         {user_id: {"trafficBlocked": False, "blockedSourceIps": []}}
@@ -1054,10 +1157,14 @@ def start_traffic_collector() -> None:
 
 
 def stop_traffic_collector() -> None:
-    global _last_connection_sample_monotonic
+    global _last_connection_sample_monotonic, _expiration_observation, _online_snapshot
+    global _native_observation
     stop_event.set()
     if collector_thread and collector_thread.is_alive():
         collector_thread.join(timeout=SAMPLE_INTERVAL_SECONDS + 1)
     connection_details.clear()
     _last_connection_sample_monotonic = None
+    _expiration_observation = None
+    _online_snapshot = None
+    _native_observation = None
     _reset_read_summary_cache()

@@ -18,6 +18,8 @@
 
 revision 目录包含 `current.bundle.json`、`last_good.bundle.json`、`transaction.json`；旧 `current.json/last_good.json` 仅作配置快照兼容，不能单独用于回滚。事务日志包含敏感凭据，权限为 0600；禁止贴入工单、集中日志或非受控审计快照。
 
+`bash install.sh rollback` 通过 Agent 的 revision API 执行回滚。请求中断时，先检查 Agent 日志和 revision 状态，确认上次操作结果后再决定是否重试。
+
 - 启动在迁移与采集任务之前恢复日志。`prepared` 恢复旧 config、registry、revision state 与全部快照，再 reload 并回读；`committed` 校验完整包及状态后清理日志。
 - 恢复失败、日志损坏或首次发布失败且无旧 config 可证实恢复时，保留日志，启动失败，修改和 reload 被拒绝。不会把“文件已移除”称为“运行态已回退”。
 - 首先只读核对节点身份、受控备份时间、文件存在性、state 中预期/观察摘要及日志阶段；不导出完整凭据。确认磁盘权限、空间及 sing-box 可用性后，**经维护审批重启 Node Manager** 会重试已有自动恢复。不能删除 journal 来绕过门禁。

@@ -65,11 +65,11 @@ from revision import (
 )
 from monitor.status import get_node_status, start_status_sampler, stop_status_sampler
 from monitor.traffic import (
-    collect_traffic,
     delete_user_traffic,
     get_traffic_totals,
     get_user_traffic,
     get_user_traffic_store_snapshot,
+    request_traffic_refresh,
     start_traffic_collector,
     stop_traffic_collector,
     reset_user_traffic,
@@ -808,8 +808,15 @@ def batch_delete_users_endpoint(
 
 
 @app.get("/api/user/{userId}/traffic", response_model=TrafficResponse, tags=["users"])
-def get_user_traffic_endpoint(userId: str, _token: str = Depends(verify_token)):
+def get_user_traffic_endpoint(userId: str, response: Response, _token: str = Depends(verify_token)):
+    response.headers["Cache-Control"] = "no-store"
     return get_user_traffic(userId)
+
+
+@app.post("/api/node/traffic/refresh", tags=["node"])
+def refresh_node_traffic_endpoint(response: Response, _token: str = Depends(verify_token)):
+    response.headers["Cache-Control"] = "no-store"
+    return {"status": request_traffic_refresh()}
 
 
 @app.post("/api/user/{userId}/traffic/reset", tags=["users"])

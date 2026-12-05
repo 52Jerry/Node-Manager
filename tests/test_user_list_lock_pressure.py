@@ -129,7 +129,7 @@ def test_expiration_scheduler_skips_writer_when_no_user_needs_rule(tmp_path, mon
     }
     config["route"]["rules"].append({"auth_user": names, "action": "reject"})
     monkeypatch.setattr(manager, "_user_auth_names", lambda _registry, _user_id: names)
-    monkeypatch.setattr(manager, "_connections_to_close_for_expired_users", lambda *_: set())
+    monkeypatch.setattr(manager, "_connections_to_close_for_expired_users", lambda *args, **kwargs: set())
     assert manager.process_user_expirations(now) == 0
 
 

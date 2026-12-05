@@ -9,7 +9,26 @@ class RuntimeCounterTests(unittest.TestCase):
     def snapshot(self, upload=100, download=200, instance="first"):
         return {"instanceId": instance, "users": [{"inbound": "socks", "user": "alias", "upload": upload, "download": download}]}
     def collect(self, store, snapshot):
-        apply_counters(store, snapshot, {"alias": "user"}, {})
+        return apply_counters(store, snapshot, {"alias": "user"}, {})
+
+    def test_dirty_flag_tracks_zero_byte_baselines_and_retirement_intent(self):
+        store = {"users": {}}
+        snapshot = {**self.snapshot(), "counterVersion": 2}
+        snapshot["users"][0].update(id="known", retirable=False)
+        self.assertTrue(self.collect(store, snapshot))
+        self.assertFalse(self.collect(store, snapshot))
+        usage = copy.deepcopy(store["users"])
+
+        snapshot["users"].append({"inbound": "socks", "user": "other", "id": "unmanaged",
+                                  "upload": 0, "download": 0, "retirable": False})
+        self.assertTrue(self.collect(store, snapshot))
+        self.assertEqual(store["users"], usage)
+        self.assertFalse(self.collect(store, snapshot))
+
+        snapshot["users"][0]["retirable"] = True
+        self.assertTrue(self.collect(store, snapshot))
+        self.assertEqual(store["users"], usage)
+
     def test_repeated_snapshot_reset_and_process_restart_do_not_double_count(self):
         store = {"users": {}}
         self.collect(store, self.snapshot())

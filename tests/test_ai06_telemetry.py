@@ -91,7 +91,7 @@ class CollectionFailureTest(unittest.TestCase):
         self.path.write_text("{broken", encoding="utf-8")
         with patch.object(traffic.singbox_api, "get_connections", return_value={"connections": []}), \
              patch.object(traffic, "sync_user_enforcements") as enforcement:
-            result = traffic.get_user_traffic("fake")
+            result = traffic.get_user_traffic("fake", refresh=True)
         self.assertIsNone(result["measuredTotal"])
         self.assertEqual(self.path.read_text(encoding="utf-8"), "{broken")
         enforcement.assert_not_called()
@@ -166,7 +166,7 @@ class CollectionFailureTest(unittest.TestCase):
                    for index in range(40)]
         with patch.object(traffic.singbox_api, "get_connections", return_value={"connections": entries}), \
              patch.object(traffic.singbox_api, "close_connection") as close:
-            result = traffic.get_user_traffic("fake")
+            result = traffic.get_user_traffic("fake", refresh=True)
         self.assertIsNone(result["verifiedDeviceCount"])
         self.assertEqual(result["activeConnections"], 40)
         self.assertEqual(result["observedSourceCount"], 1)
@@ -182,7 +182,7 @@ class CollectionFailureTest(unittest.TestCase):
                  patch.object(traffic, "get_user_policies", return_value={"fake": {"maxSourceIps": 1}}), \
                  patch.object(traffic.config.monitoring, "relay_source_cidrs", "192.0.2.8/32"), \
                  patch.object(traffic.singbox_api, "close_connection") as close:
-                result = traffic.get_user_traffic("fake")
+                result = traffic.get_user_traffic("fake", refresh=True)
             self.assertIsNone(result["verifiedDeviceCount"])
             self.assertEqual(result["sourceLimitDecision"], "suspended_unreliable_source_review_required")
             self.assertTrue(result["alertRequired"])
@@ -192,12 +192,12 @@ class CollectionFailureTest(unittest.TestCase):
         entries = [{"id": "fake", "chains": ["node-manager-out:fake"],
                     "metadata": {"host": "ai06.private.example", "destinationIP": "192.0.2.1"}}]
         with patch.object(traffic.singbox_api, "get_connections", return_value={"connections": entries}):
-            result = traffic.get_user_traffic("fake")
+            result = traffic.get_user_traffic("fake", refresh=True)
         self.assertEqual(result["onlineConnections"][0]["host"], "ai06.private.example")
         self.assertNotIn("ai06.private.example", self.path.read_text(encoding="utf-8"))
         self.assertNotIn("destinationIp", self.path.read_text(encoding="utf-8"))
         with patch.object(traffic.singbox_api, "get_connections", return_value=None):
-            result = traffic.get_user_traffic("fake")
+            result = traffic.get_user_traffic("fake", refresh=True)
         self.assertIsNone(result["onlineConnections"])
         self.assertNotIn(str(self.path), traffic.connection_details)
 
