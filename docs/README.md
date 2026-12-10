@@ -14,5 +14,6 @@
 | Linux 灰度检查、通过标准与回滚 | [linux-canary-validation.md](linux-canary-validation.md) |
 | 连接快照性能 | [connection-snapshot-performance.txt](connection-snapshot-performance.txt) |
 | 来源 IP 限制 | [SOURCE_IP_LIMITS.md](SOURCE_IP_LIMITS.md) |
+| 流量账本实验原型 | [traffic-ledger-prototype.md](traffic-ledger-prototype.md) |
 
 构建缓存、Python 缓存和运行日志由 `.gitignore` 排除；真实运行配置、Token、用户注册表和流量数据不能作为示例配置提交。现有未提交的节点整改代码保持原样。

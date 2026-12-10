@@ -179,6 +179,9 @@ def _remove(data, registry, user_id):
 
 
 def apply_users(request: ReplicationRequest):
+    if not traffic.replication_storage_supported():
+        # The cross-file recovery journal stages a JSON ledger with the config.
+        raise ReplicationConflict("REPLICATION_REQUIRES_JSON_LEDGER")
     now = datetime.now(timezone.utc)
     # Expired accounts are never recreated, even from an old disaster-recovery snapshot.
     desired = {user.userId: user for user in request.users if manager._as_utc(user.expiresAt) > now}

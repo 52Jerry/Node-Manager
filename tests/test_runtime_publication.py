@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from test_next_stage import manager, main, traffic, base_singbox_config
@@ -417,6 +418,74 @@ class RuntimePublicationTests(unittest.TestCase):
         usage = json.loads(traffic.TRAFFIC_PATH.read_bytes())["users"]["customer"]
         self.assertEqual((usage["upload"], usage["download"]), (100, 50))
         self.assertEqual(usage["status"], "traffic_limited")
+
+    @patch.object(traffic, "SPLIT_CONNECTION_STORE", True)
+    def test_sqlite_ledger_preserves_quota_and_counts_only_new_bytes_after_restart(self):
+        self._prototype_preserves_quota_and_counts_only_new_bytes(traffic.SQLiteTrafficLedger)
+
+    @patch.object(traffic, "SPLIT_CONNECTION_STORE", True)
+    def test_append_ledger_preserves_quota_and_counts_only_new_bytes_after_restart(self):
+        self._prototype_preserves_quota_and_counts_only_new_bytes(traffic.AppendTrafficLedger)
+
+    def _prototype_preserves_quota_and_counts_only_new_bytes(self, ledger_type):
+        self.create()
+        manager.update_user_policy("customer", {"trafficLimitBytes": 120})
+        path = self.root / "prototype-traffic"
+        ledger = ledger_type(path)
+        self.addCleanup(ledger.close)
+        self.addCleanup(traffic.stop_traffic_collector)
+        self.fake.native = [{"inbound": "socks", "user": "customer", "upload": 100, "download": 10}]
+        snapshot = {"connections": [{"id": "open", "chains": ["node-manager-out:customer"]}]}
+        with patch.object(traffic.singbox_api, "get_connections", return_value=snapshot), \
+             patch.object(traffic, "sync_user_enforcements"):
+            with patch.object(traffic, "_prototype_ledger", ledger), \
+                 patch.object(traffic, "_claim_connection_sample", return_value=True):
+                self.assertTrue(traffic.collect_traffic())
+                self.assertEqual(traffic.get_traffic_totals(refresh=False)["total"], 110)
+            traffic.stop_traffic_collector()
+            reopened = ledger_type(path)
+            self.addCleanup(reopened.close)
+            self.fake.native[0]["upload"] = 120
+            with patch.object(traffic, "_prototype_ledger", reopened), \
+                 patch.object(traffic, "_claim_connection_sample", return_value=True), \
+                 patch.object(traffic.singbox_api, "close_connection", return_value=True) as close:
+                self.assertTrue(traffic.collect_traffic())
+                self.assertEqual(traffic.get_user_traffic("customer")["total"], 130)
+                close.assert_called_once_with("open")
+                self.assertEqual(reopened.read()["users"]["customer"]["status"], "traffic_limited")
+                traffic.reset_user_traffic("customer")
+                self.fake.native[0]["upload"] = 124
+                self.assertTrue(traffic.collect_traffic())
+                self.assertEqual(traffic.get_traffic_totals(refresh=False)["total"], 4)
+        self.assertFalse(traffic.TRAFFIC_PATH.exists())
+
+    @patch.object(traffic, "SPLIT_CONNECTION_STORE", True)
+    def test_sqlite_ledger_still_supplies_expiration_snapshot_for_close_retries(self):
+        self._prototype_supplies_expiration_snapshot(traffic.SQLiteTrafficLedger)
+
+    @patch.object(traffic, "SPLIT_CONNECTION_STORE", True)
+    def test_append_ledger_still_supplies_expiration_snapshot_for_close_retries(self):
+        self._prototype_supplies_expiration_snapshot(traffic.AppendTrafficLedger)
+
+    def _prototype_supplies_expiration_snapshot(self, ledger_type):
+        self.create()
+        now = datetime.now(timezone.utc)
+        manager.update_user_expiration("customer", now + timedelta(minutes=1))
+        ledger = ledger_type(self.root / "prototype-traffic")
+        self.addCleanup(ledger.close)
+        self.addCleanup(traffic.stop_traffic_collector)
+        snapshot = {"connections": [{"id": "expired", "chains": ["node-manager-out:customer"]}]}
+        with patch.object(traffic, "_prototype_ledger", ledger), \
+             patch.object(traffic, "_claim_connection_sample", return_value=True), \
+             patch.object(traffic.singbox_api, "get_connections", return_value=snapshot) as fetch, \
+             patch.object(traffic.singbox_api, "close_connection", side_effect=[False, True]) as close, \
+             patch.object(traffic, "sync_user_enforcements"):
+            self.assertTrue(traffic.collect_traffic())
+            self.assertEqual(manager.process_user_expirations(now + timedelta(minutes=2)), 1)
+            self.assertEqual(manager.process_user_expirations(now + timedelta(minutes=2)), 0)
+        fetch.assert_called_once_with()
+        self.assertEqual([call.args for call in close.call_args_list], [("expired",), ("expired",)])
+        self.assertTrue(manager.read_registry()["users"]["customer"][manager.EXPIRATION_BLOCKED_KEY])
 
     @patch.object(traffic, "SPLIT_CONNECTION_STORE", True)
     def test_agent_restart_retains_previously_admitted_connection_under_limit(self):

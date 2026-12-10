@@ -1,5 +1,7 @@
 import unittest
+from contextlib import closing
 from datetime import datetime,timedelta,timezone
+from unittest.mock import patch
 import test_next_stage as fixture
 from test_next_stage import manager,traffic,main,TestClient
 
@@ -46,6 +48,22 @@ class SharedQuotaApiTests(unittest.TestCase):
         before=manager.read_registry()['users']['independent'].copy()
         self.test_single_bounded_apply_and_repeat_publish_rules_once()
         self.assertEqual(manager.read_registry()['users']['independent'],before)
+
+    def test_sqlite_ledger_keeps_shared_quota_proof_across_reopen(self):
+        self._prototype_keeps_shared_quota_proof(traffic.SQLiteTrafficLedger, ".sqlite3")
+
+    def test_append_ledger_keeps_shared_quota_proof_across_reopen(self):
+        self._prototype_keeps_shared_quota_proof(traffic.AppendTrafficLedger, ".journal")
+
+    def _prototype_keeps_shared_quota_proof(self, ledger_type, suffix):
+        path = self.traffic_path.with_suffix(suffix)
+        with closing(ledger_type(path)) as ledger, \
+             patch.object(traffic, "_prototype_ledger", ledger):
+            self.test_single_bounded_apply_and_repeat_publish_rules_once()
+        with closing(ledger_type(path)) as reopened:
+            usage = reopened.read()["users"]["user-1"]
+        self.assertEqual(usage["status"], "traffic_limited")
+        self.assertIn("other-node", usage["sharedQuotaEvidence"])
 
     def test_existing_native_reset_route_is_registered_once(self):
         routes=[r for r in main.app.routes if getattr(r,'path',None)=='/api/user/{userId}/traffic/reset']

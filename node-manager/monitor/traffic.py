@@ -28,6 +28,8 @@ from monitor.source_identity import normalize_ip, source_ip_diagnostics
 from monitor.telemetry import connection_summary, sample_state
 from monitor.enforcement_wait import PendingEnforcement
 from monitor.expiration_observation import ExpirationConnections
+from monitor.traffic_ledger import SQLiteTrafficLedger
+from monitor.traffic_journal import AppendTrafficLedger
 
 
 logger = logging.getLogger(__name__)
@@ -53,6 +55,8 @@ _last_connection_sample_monotonic: float | None = None
 _last_collection_finished_at: float | None = None
 _expiration_observation: tuple[Path, float, float, ExpirationConnections] | None = None
 _native_observation: tuple[tuple, str] | None = None
+# Injected by the local prototype harness. The service uses the JSON ledger.
+_prototype_ledger: SQLiteTrafficLedger | AppendTrafficLedger | None = None
 _DETACHED_CONNECTION_STORAGE = ("separate", "memory")
 
 
@@ -74,6 +78,11 @@ _read_summary_key: tuple | None = None
 _read_summary: dict[str, Any] | None = None
 
 
+def replication_storage_supported() -> bool:
+    """Return whether replication can stage the JSON ledger transaction."""
+    return _prototype_ledger is None
+
+
 def _connection_store_path() -> Path:
     override = os.environ.get("NODE_MANAGER_CONNECTION_STORE")
     if override:
@@ -90,10 +99,16 @@ def _file_version(path: Path) -> tuple:
             stat.st_mtime_ns, stat.st_ctime_ns)
 
 
+def _ledger_version() -> tuple:
+    if _prototype_ledger is not None:
+        return _prototype_ledger.version()
+    return _file_version(TRAFFIC_PATH)
+
+
 def _store_version() -> tuple:
     snapshot = _online_snapshot
     key = snapshot.key if snapshot is not None and snapshot.path == TRAFFIC_PATH else None
-    return _file_version(Path(TRAFFIC_PATH)), key
+    return _ledger_version(), key
 
 
 def _matching_online_snapshot(store: dict[str, Any]) -> _OnlineSnapshot | None:
@@ -212,7 +227,7 @@ def _get_read_summary(
 
 def _publish_read_summary(
     store: dict[str, Any],
-    committed: os.stat_result,
+    committed: os.stat_result | tuple,
 ) -> None:
     global _read_summary_key, _read_summary
     # Cache maintenance must never make an accounting write fail or wait for a
@@ -221,7 +236,9 @@ def _publish_read_summary(
         return
     try:
         version = _store_version()
-        if not _matches_file_version(version[0], committed):
+        matches = (_matches_file_version(version[0], committed)
+                   if isinstance(committed, os.stat_result) else version[0] == committed)
+        if not matches:
             return
         summary = _summarize_store(store)
         _read_summary_key, _read_summary = version, summary
@@ -343,9 +360,14 @@ def _read_legacy_connection_store(expected_at: str | None) -> dict[str, Any] | N
 
 
 def _read_store(include_connections: bool = True) -> dict[str, Any]:
-    if not TRAFFIC_PATH.exists():
-        return _empty_store()
-    data = _load_json_dict(TRAFFIC_PATH, "traffic_store_unreadable")
+    if _prototype_ledger is not None:
+        data = _prototype_ledger.read()
+        if data is None:
+            return _empty_store()
+    else:
+        if not TRAFFIC_PATH.exists():
+            return _empty_store()
+        data = _load_json_dict(TRAFFIC_PATH, "traffic_store_unreadable")
     _validate_store_sections(data, "traffic_store_invalid")
     data.setdefault("connections", {})
     data.setdefault("collectedAt", None)
@@ -423,7 +445,10 @@ def _write_store(
         ledger.pop("connectionSnapshotId", None)
         ledger["connections"] = data["connections"]
         ledger["connectionsCollectedAt"] = data["connectionsCollectedAt"]
-    committed = _write_json_atomic(TRAFFIC_PATH, ledger)
+    if _prototype_ledger is not None:
+        committed = _prototype_ledger.write(ledger)
+    else:
+        committed = _write_json_atomic(TRAFFIC_PATH, ledger)
     _native_observation = None
     if memory_sample:
         _online_snapshot = next_snapshot
@@ -683,6 +708,8 @@ def _sample_traffic() -> tuple[dict[str, dict[str, Any]], set[str], bool] | None
     global _expiration_observation, _native_observation
     from singbox.runtime_client import enabled as runtime_enabled, RuntimeClient
     runtime_mode = runtime_enabled()
+    if _prototype_ledger is not None and not (runtime_mode and SPLIT_CONNECTION_STORE):
+        raise ValueError("prototype_traffic_requires_native_counters_and_in_memory_connections")
     connection_due = _claim_connection_sample(runtime_mode)
     snapshot = None
     if connection_due:
@@ -702,7 +729,7 @@ def _sample_traffic() -> tuple[dict[str, dict[str, Any]], set[str], bool] | None
         native_snapshot = RuntimeClient().counters() if runtime_mode else None
     if not connection_due:
         with traffic_lock:
-            ledger_version = _file_version(TRAFFIC_PATH)
+            ledger_version = _ledger_version()
             store = _read_store(include_connections=False)
             with runtime_metrics.measure("collector_projection"):
                 auth_map = get_user_monitoring_snapshot().auth_map
@@ -710,7 +737,7 @@ def _sample_traffic() -> tuple[dict[str, dict[str, Any]], set[str], bool] | None
             collected_at = _now()
             if (changed is False and store.get("connectionStorage") == "memory"
                     and store.get("collectedAt") and ledger_version[1] is not None):
-                if ledger_version != _file_version(TRAFFIC_PATH):
+                if ledger_version != _ledger_version():
                     raise OSError("traffic_store_changed_during_collection")
                 # The validated counters match this durable version. Keep the
                 # accounting clock fresh independently of the connection clock.
@@ -939,9 +966,9 @@ def get_user_traffic(
     if store is None:
         with traffic_lock:
             try:
-                ledger_version = _file_version(TRAFFIC_PATH) if _native_observation else None
+                ledger_version = _ledger_version() if _native_observation else None
                 store = _read_store(include_connections=include_online)
-                if ledger_version is not None and ledger_version == _file_version(TRAFFIC_PATH):
+                if ledger_version is not None and ledger_version == _ledger_version():
                     store["collectedAt"] = _accounting_collected_at(ledger_version, store["collectedAt"])
             except OSError:
                 store = _empty_store()
